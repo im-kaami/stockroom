@@ -197,7 +197,7 @@ def list_items(
         with connection.cursor() as cursor:
             cursor.execute(
                 """SELECT * FROM public.items
-                WHERE (%s OR archived = %s) AND (NOT %s OR quantity <= minimum_stock)
+                WHERE (%s OR archived = %s) AND (NOT %s OR (quantity > 0 AND quantity <= minimum_stock))
                 AND (NOT %s OR quantity = 0)
                 AND (strpos(lower(name), lower(%s)) > 0 OR strpos(lower(sku), lower(%s)) > 0)
                 ORDER BY id LIMIT %s OFFSET %s""",
