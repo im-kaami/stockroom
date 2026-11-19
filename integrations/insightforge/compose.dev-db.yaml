@@ -1,0 +1,29 @@
+# Disposable, labelled PostgreSQL used to try the analytics integration before it is adopted
+# by the live stack. It is a separate Compose project: it never touches cloud-inventory.
+#
+# Started and removed only by scripts/Setup-InsightForge.ps1 (-Target Dev). No port is
+# published here; the loopback forwarder (compose.forwarder.yaml) is the only way in.
+name: stockroom-insightforge-dev
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: inventory
+      POSTGRES_USER: inventory_admin
+      POSTGRES_PASSWORD: ${DEV_POSTGRES_PASSWORD:?set by scripts/Setup-InsightForge.ps1}
+    labels:
+      com.cloud-inventory.insightforge-disposable: "true"
+    volumes:
+      - dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inventory_admin -d inventory"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  dev_data:
+    labels:
+      com.cloud-inventory.insightforge-disposable: "true"

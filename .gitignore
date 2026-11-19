@@ -8,3 +8,6 @@ backups/
 *.dump.partial
 
 node_modules/
+
+# Local InsightForge analytics integration: generated secrets, application database, storage, logs.
+/.insightforge/

@@ -18,6 +18,13 @@ guarantee: do not write to the database while a backup runs.
 Existing files in backups/ are never overwritten or deleted.
 No credentials are read or written.
 
+Authentication tables: when the database has them, rows of auth_sessions and
+auth_login_throttle are left out of the dump (their definitions stay), so restoring a
+backup signs every user out. The rows of app_users ARE in the dump, including password
+hashes: treat the dump as secret. The manifest holds only a row count and a SHA-256 of
+that table. Role settings of inventory_analytics (login, password, limits) are not in a
+dump and are re-applied with Set-AnalyticsAccess.ps1 -Enable.
+
 .PARAMETER ProjectName
 Compose project whose `db` container is backed up. Default: cloud-inventory.
 Lets an isolated test stack be backed up without touching the real one.
@@ -77,9 +84,18 @@ try {
     Write-Host "Source: $sourceName ($($source.Id.Substring(0, 12))), image $($source.Image)"
     Write-Host ("Rows before: {0}" -f (Format-TableCounts $fingerprintBefore))
 
-    $dumpTimer = [Diagnostics.Stopwatch]::StartNew()
-    $null = Invoke-Docker -Arguments @('exec', $source.Id, 'pg_dump', '-U', $script:DatabaseAdmin, '-d', $script:DatabaseName,
+    # Sessions and sign-in throttle rows are ephemeral and security-sensitive: keep their
+    # definitions, leave their rows out, so a recovery signs everybody out.
+    $excludedTables = @(Get-EphemeralAuthTables $fingerprintBefore | ForEach-Object { "public.$_" })
+    $hasUserTable = $null -ne $fingerprintBefore.tables.PSObject.Properties['app_users']
+    $dumpArguments = @('exec', $source.Id, 'pg_dump', '-U', $script:DatabaseAdmin, '-d', $script:DatabaseName,
         '-w', '--format=custom', '--file', $containerTemp)
+    foreach ($table in $excludedTables) { $dumpArguments += "--exclude-table-data=$table" }
+    if ($excludedTables.Count -gt 0) { Write-Host "Data excluded from the dump: $($excludedTables -join ', ')" }
+    if ($hasUserTable) { Write-Host 'WARNING: this dump contains password hashes (app_users). Keep it private and off Git.' -ForegroundColor Yellow }
+
+    $dumpTimer = [Diagnostics.Stopwatch]::StartNew()
+    $null = Invoke-Docker -Arguments $dumpArguments
     $dumpTimer.Stop()
 
     $pgDumpVersion = (Invoke-Docker -Arguments @('exec', $source.Id, 'pg_dump', '--version')).StdOut.Trim()
@@ -104,6 +120,16 @@ try {
     }
 
     $roles = @($fingerprintBefore.info.roles)
+    $limitations = @(
+        'Roles, passwords, pg_hba.conf, server settings, and the database-level ACL are not in the dump; the manifest records role names and attributes only.',
+        'Restoring recreates data, schema, owners, and table/column/sequence/schema privileges, but not login credentials.'
+    )
+    if ($excludedTables.Count -gt 0) {
+        $limitations += 'Rows of auth_sessions and auth_login_throttle are not in the dump: a restore signs every user out and clears sign-in lockouts.'
+    }
+    if (@($roles | Where-Object { $_.name -eq 'inventory_analytics' }).Count -gt 0) {
+        $limitations += 'Role settings (login right, password, connection limit, statement_timeout, read-only default, search_path) are not in the dump: re-run scripts/Set-AnalyticsAccess.ps1 -Enable after a recovery.'
+    }
     $manifest = [ordered]@{
         manifestVersion = 1
         createdUtc      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
@@ -140,11 +166,11 @@ try {
         }
         sourceFingerprint = $fingerprintBefore
         durations         = [ordered]@{ pgDumpSeconds = [math]::Round($dumpTimer.Elapsed.TotalSeconds, 2) }
-        limitations       = @(
-            'Roles, passwords, pg_hba.conf, server settings, and the database-level ACL are not in the dump; the manifest records role names and attributes only.',
-            'Restoring recreates data, schema, owners, and table/column/sequence/schema privileges, but not login credentials.'
-        )
+        limitations       = $limitations
     }
+    # New keys only when the matching tables exist, so a backup of an older schema keeps its old manifest shape.
+    if ($excludedTables.Count -gt 0) { $manifest.dump.dataExcludedTables = $excludedTables }
+    if ($hasUserTable) { $manifest.dump.containsPasswordHashes = $true }
     $manifest.durations.totalSeconds = [math]::Round($totalTimer.Elapsed.TotalSeconds, 2)
     Write-Utf8File -Path $manifestPath -Text ($manifest | ConvertTo-Json -Depth 12)
     $completed = $true

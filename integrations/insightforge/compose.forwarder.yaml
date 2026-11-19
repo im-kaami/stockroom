@@ -1,0 +1,35 @@
+# Loopback-only TCP forwarder to a PostgreSQL container that publishes no port.
+#
+# The forwarder joins an EXISTING Docker network (the database container is neither
+# replaced nor restarted) and publishes one port on 127.0.0.1 of this computer. The
+# InsightForge host process connects there as the read-only role inventory_analytics.
+#
+# Variables (set by scripts/Start-InsightForge.ps1, never in a file):
+#   FORWARD_NETWORK  existing network name, e.g. cloud-inventory_default
+#   FORWARD_PORT     loopback port on this computer
+#   FORWARD_IP       fixed address of the forwarder inside that network
+services:
+  forwarder:
+    image: alpine/socat:1.8.0.3
+    command: ["TCP-LISTEN:5432,fork,reuseaddr", "TCP:db:5432"]
+    ports:
+      - "127.0.0.1:${FORWARD_PORT:?set by scripts/Start-InsightForge.ps1}:5432"
+    networks:
+      target:
+        # A fixed address near the top of the network's range, so pg_hba.conf can name it
+        # (scripts/Set-ForwarderAccess.ps1): only this address may use inventory_analytics,
+        # and this address may use no other role.
+        ipv4_address: ${FORWARD_IP:?set by scripts/Start-InsightForge.ps1}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    labels:
+      com.cloud-inventory.insightforge-forwarder: "true"
+
+networks:
+  target:
+    external: true
+    name: ${FORWARD_NETWORK:?set by scripts/Start-InsightForge.ps1}

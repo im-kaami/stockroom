@@ -1,12 +1,17 @@
-"""Create/list/validation checks against the disposable stack's API. Items use per-run unique SKUs."""
+"""Create/list/validation checks against the disposable stack's API. Items use per-run unique SKUs.
+
+Signed in as the disposable operator account (cookie session, fixed Origin, CSRF token).
+"""
 import test_support
 from main import connect
 
-ctx = test_support.begin("verify_inventory", urls=["TEST_API_BASE_URL"])
+ctx = test_support.begin("verify_inventory", urls=["TEST_API_BASE_URL"], roles=["operator"])
+operator = ctx.login("operator")
+operator_name, _ = ctx.credentials("operator")
 
 
 def request(method, path, body=None):
-    return test_support.http_json(ctx.api, method, path, body)
+    return operator.call(method, path, body)
 
 
 payload = {"sku": "TEST-INV-" + ctx.run_id, "name": "Inventory verification item", "initial_quantity": 10,
@@ -21,8 +26,8 @@ with connect() as connection:
     with connection.cursor() as cursor:
         cursor.execute("SELECT current_user AS who")
         assert cursor.fetchone()["who"] == "inventory_app"
-        cursor.execute("SELECT change, reason FROM stock_movements WHERE item_id = %s", (item["id"],))
-        assert cursor.fetchall() == [{"change": 10, "reason": "Opening stock"}]
+        cursor.execute("SELECT change, reason, actor_username FROM stock_movements WHERE item_id = %s", (item["id"],))
+        assert cursor.fetchall() == [{"change": 10, "reason": "Opening stock", "actor_username": operator_name}]
         cursor.execute("SELECT has_table_privilege(current_user, 'items', 'DELETE') AS allowed")
         assert cursor.fetchone()["allowed"] is False
 assert request("POST", "/api/items", payload)[0] == 409
@@ -43,5 +48,5 @@ with connect() as connection:
 assert request("GET", "/api/items?limit=0")[0] == 422
 test_support.finish(
     "verify_inventory",
-    "PASS: create/list, exact cost, opening history, duplicate protection, invalid input,",
-    "      zero opening stock, low-stock filter, pagination validation, no DELETE privilege.")
+    "PASS: create/list as the signed-in operator, exact cost, opening history with the session actor,",
+    "      duplicate protection, invalid input, zero opening stock, low-stock filter, pagination validation, no DELETE privilege.")

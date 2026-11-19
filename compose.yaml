@@ -21,6 +21,13 @@ services:
       DB_NAME: inventory
       DB_USER: inventory_app
       DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}
+      # Local development over plain http on loopback: the session cookie cannot be Secure here.
+      # The backend refuses to start with AUTH_COOKIE_SECURE=false unless every allowed origin is
+      # loopback. For any other deployment use https origins and remove AUTH_COOKIE_SECURE.
+      AUTH_COOKIE_SECURE: "false"
+      AUTH_ALLOWED_ORIGINS: ${AUTH_ALLOWED_ORIGINS:-http://127.0.0.1:3100,http://localhost:3100}
+      AUTH_IDLE_TIMEOUT_MINUTES: ${AUTH_IDLE_TIMEOUT_MINUTES:-120}
+      AUTH_ABSOLUTE_TIMEOUT_HOURS: ${AUTH_ABSOLUTE_TIMEOUT_HOURS:-12}
     ports:
       - "127.0.0.1:8100:8000"
     depends_on:

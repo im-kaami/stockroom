@@ -1,0 +1,17 @@
+# Overlay that gives the LIVE Stockroom backend access to the local InsightForge adapter.
+# NOT applied yet: it takes effect only at live adoption, together with the rebuild of the
+# backend image that contains backend/analytics.py.
+#
+#   docker compose -f compose.yaml -f integrations/insightforge/compose.analytics.yaml up -d --build backend
+#
+# The file .insightforge/stockroom-analytics.env (INSIGHTFORGE_URL, INSIGHTFORGE_TOKEN,
+# INSIGHTFORGE_DATASET_ID) is written by scripts/Setup-InsightForge.ps1, is git-ignored and is
+# readable only by the current Windows user. Paths here are relative to the project directory
+# (the folder of compose.yaml). Without this overlay the analytics routes answer "not configured".
+services:
+  backend:
+    env_file:
+      - path: .insightforge/stockroom-analytics.env
+        required: true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

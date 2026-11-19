@@ -12,8 +12,10 @@ migration. Order of events:
   2. compare every applied ledger row with the files: unknown/future version,
      changed name or checksum, or a pending version below an applied one is an
      error, and nothing has been written yet
-  3. -Apply only: provision role inventory_app (create + set password), create
-     public.schema_migrations, grant the app SELECT on it and nothing else
+  3. -Apply only: provision role inventory_app (create + set password), create role
+     inventory_analytics NOLOGIN without a password if it is missing (an existing one is
+     never altered), create public.schema_migrations, grant the app SELECT on it and
+     nothing else
   4. -Apply only: each pending migration runs in its own transaction together
      with its ledger INSERT, in version order; the first failure stops the run
 
@@ -53,6 +55,7 @@ $DatabaseService = 'db'
 $DatabaseName = 'inventory'
 $DatabaseAdmin = 'inventory_admin'
 $AppRole = 'inventory_app'
+$AnalyticsRole = 'inventory_analytics'
 
 function Invoke-Native {
     # Runs a native command; stdout and stderr are captured separately. The caller checks ExitCode.
@@ -259,6 +262,7 @@ SELECT set_config('inventory.known_migrations', :'known', false) AS ignored \gse
 $VerifySql
 SELECT format('LEDGER %s', CASE WHEN to_regclass('public.schema_migrations') IS NULL THEN 'absent (would be created)' ELSE 'present' END);
 SELECT format('ROLE $AppRole %s', CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$AppRole') THEN 'exists (password would be reset)' ELSE 'missing (would be created)' END);
+SELECT format('ROLE $AnalyticsRole %s', CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$AnalyticsRole') THEN 'exists (left unchanged)' ELSE 'missing (would be created NOLOGIN)' END);
 SELECT format('MIGRATION %s %s', k.name,
        CASE WHEN position(',' || k.version || ',' IN current_setting('inventory.applied_versions')) > 0 THEN 'applied' ELSE 'pending' END)
 FROM jsonb_to_recordset(current_setting('inventory.known_migrations')::jsonb) AS k(version integer, name text, checksum text)
@@ -287,6 +291,11 @@ SELECT format('CREATE ROLE $AppRole LOGIN PASSWORD %L', :'app_password')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$AppRole')
 \gexec
 SELECT format('ALTER ROLE $AppRole PASSWORD %L', :'app_password')
+\gexec
+-- Reporting role used by migration 0003. Created only when missing and then left alone:
+-- no password, no login. scripts/Set-AnalyticsAccess.ps1 -Enable grants those later.
+SELECT 'CREATE ROLE $AnalyticsRole NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$AnalyticsRole')
 \gexec
 CREATE TABLE IF NOT EXISTS public.schema_migrations (
     version integer PRIMARY KEY CHECK (version > 0),

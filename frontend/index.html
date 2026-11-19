@@ -18,6 +18,7 @@
     <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5 M4 17v-5h5 M5.5 7a7.5 7.5 0 0 1 12.9-1L20 9 M4 15l1.6 3A7.5 7.5 0 0 0 18.5 17"/></symbol>
     <symbol id="icon-back" viewBox="0 0 24 24"><path d="m10 5-7 7 7 7 M3 12h18"/></symbol>
     <symbol id="icon-book" viewBox="0 0 24 24"><path d="M12 5v16 M3 3c4 0 6 0 9 2 3-2 5-2 9-2v16c-4 0-6 0-9 2-3-2-5-2-9-2V3Z"/></symbol>
+    <symbol id="icon-chart" viewBox="0 0 24 24"><path d="M4 20V10 M10 20V4 M16 20v-7 M22 20H2"/></symbol>
   </defs></svg>
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="app-header">
@@ -26,16 +27,41 @@
         <span class="brand-mark"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-box"></use></svg></span><span class="brand-copy"><strong>Stockroom</strong><span>Inventory management</span></span>
       </a>
       <span class="workspace-label">Inventory &amp; stock control</span>
+      <div id="session-bar" class="session-bar" hidden>
+        <p class="session-identity"><span class="session-name"><span id="session-name"></span><small id="session-username"></small></span><span id="session-role" class="role-badge"></span></p>
+        <button id="logout" type="button" class="header-button">Sign out</button>
+      </div>
     </div>
   </header>
-  <div class="navigation"><nav class="shell tab-list" role="tablist" aria-label="Main navigation">
+  <div id="app-navigation" class="navigation" hidden><nav class="shell tab-list" role="tablist" aria-label="Main navigation">
     <button id="tab-inventory" role="tab" aria-controls="panel-inventory" aria-selected="true" tabindex="0" data-tab="inventory"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-grid"></use></svg>Inventory</button>
-    <button id="tab-add" role="tab" aria-controls="panel-add" aria-selected="false" tabindex="-1" data-tab="add"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-plus"></use></svg>Add item</button>
-    <button id="tab-manage" role="tab" aria-controls="panel-manage" aria-selected="false" tabindex="-1" data-tab="manage"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-sliders"></use></svg>Manage item</button>
+    <button id="tab-add" class="write-only" role="tab" aria-controls="panel-add" aria-selected="false" tabindex="-1" data-tab="add"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-plus"></use></svg>Add item</button>
+    <button id="tab-manage" role="tab" aria-controls="panel-manage" aria-selected="false" tabindex="-1" data-tab="manage"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-sliders"></use></svg><span id="tab-manage-label">Manage item</span></button>
+    <button id="tab-analytics" role="tab" aria-controls="panel-analytics" aria-selected="false" tabindex="-1" data-tab="analytics"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-chart"></use></svg>Analytics</button>
   </nav></div>
   <main id="main-content" class="shell" tabindex="-1">
+    <section id="auth-loading" class="auth-card surface" aria-labelledby="auth-loading-heading">
+      <h1 id="auth-loading-heading" class="sr-only">Stockroom</h1>
+      <p id="auth-status" class="auth-status" role="status" aria-live="polite">Checking your session&hellip;</p>
+      <button id="auth-retry" type="button" class="secondary" hidden>Try again</button>
+      <noscript><p class="auth-status">Stockroom needs JavaScript to run. Enable it and reload this page.</p></noscript>
+    </section>
+    <section id="signin-panel" class="auth-card surface" aria-labelledby="signin-heading" hidden>
+      <div class="auth-heading"><span class="empty-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-box"></use></svg></span><h1 id="signin-heading">Sign in</h1><p>Use your Stockroom account to view or manage inventory.</p></div>
+      <form id="signin-form" novalidate><fieldset id="signin-fields"><legend class="sr-only">Account sign-in</legend>
+        <div class="auth-fields">
+          <label>Username<input id="signin-username" name="username" type="text" required maxlength="200" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="signin-message"></label>
+          <label>Password<input id="signin-password" name="password" type="password" required maxlength="256" autocomplete="current-password" aria-describedby="signin-message"></label>
+        </div>
+        <p id="signin-message" class="feedback" role="alert"></p>
+        <div class="auth-actions"><button id="signin-submit" type="submit">Sign in</button></div>
+      </fieldset></form>
+    </section>
+    <div id="app-content" hidden>
+    <p id="global-message" class="feedback" role="status" aria-live="polite"></p>
+    <p id="readonly-banner" class="context-message read-only-only" hidden><strong>Read-only access.</strong> You can browse stock levels, items and movement history. Changes need an operator account.</p>
     <section id="panel-inventory" role="tabpanel" aria-labelledby="tab-inventory">
-      <div class="page-heading"><div><h1>Inventory</h1><p>Stock levels, prices, and the items that need attention.</p></div><button type="button" data-open="add"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-plus"></use></svg>Add item</button></div>
+      <div class="page-heading"><div><h1>Inventory</h1><p>Stock levels, prices, and the items that need attention.</p></div><button type="button" class="write-only" data-open="add"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-plus"></use></svg>Add item</button></div>
       <section class="surface inventory-surface" aria-labelledby="catalogue-heading">
         <div class="surface-heading"><div><h2 id="catalogue-heading">Item catalogue</h2></div><span class="table-note">Unit prices in USD</span></div>
         <form id="inventory-search-form" class="list-toolbar" role="search" aria-label="Search inventory">
@@ -45,7 +71,7 @@
         </form>
         <div class="list-meta"><p id="notice" class="list-message" role="status" aria-live="polite">Loading inventory&hellip;</p><span class="scroll-hint">Scroll across to see all columns</span></div>
         <div class="table-wrap" tabindex="0" role="region" aria-label="Inventory table, scroll horizontally for more columns"><table class="inventory-table"><caption class="sr-only">Inventory items with quantities, unit costs and availability</caption><thead><tr><th scope="col">Item</th><th scope="col">SKU</th><th scope="col" class="numeric">On hand</th><th scope="col" class="numeric">Minimum</th><th scope="col" class="numeric">Unit cost<span class="column-hint">USD / EUR / HUF</span></th><th scope="col">Status</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody id="items"></tbody></table></div>
-        <div id="empty" class="empty-state" hidden><span class="empty-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-box"></use></svg></span><h2>No items found</h2><p>Add an item or try another search or stock view.</p><button type="button" class="secondary" id="inventory-add-missing">Add item</button></div>
+        <div id="empty" class="empty-state" hidden><span class="empty-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-box"></use></svg></span><h2>No items found</h2><p id="empty-help">Add an item or try another search or stock view.</p><button type="button" class="secondary write-only" id="inventory-add-missing">Add item</button></div>
         <div class="table-footer"><span id="page-label">Page 1</span><div class="pagination"><button id="previous" class="secondary small" type="button" disabled>Previous</button><button id="next" class="secondary small" type="button" disabled>Next</button></div></div>
       </section>
     </section>
@@ -77,7 +103,7 @@
     </section>
 
     <section id="panel-manage" role="tabpanel" aria-labelledby="tab-manage" hidden>
-      <div class="page-heading"><div><h1>Manage item</h1><p>Record stock movements, update details, and review history.</p></div></div>
+      <div class="page-heading"><div><h1 id="manage-title">Manage item</h1><p id="manage-subtitle">Record stock movements, update details, and review history.</p></div></div>
       <section class="surface finder" aria-label="Find an item">
         <form id="manage-search-form" role="search" aria-label="Find item by name or SKU"><label for="manage-search">Find an item by name or SKU</label><div class="search-row"><span class="input-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-search"></use></svg><input id="manage-search" type="search" maxlength="200" placeholder="e.g. Classroom keyboard or KB-002" autocomplete="off" aria-controls="search-results" aria-describedby="search-message"></span><button type="submit" id="find-button">Find item</button></div></form>
         <p id="search-message" class="feedback finder-hint" role="status" aria-live="polite">Search includes active and archived items.</p>
@@ -85,12 +111,12 @@
         <button id="add-missing" class="secondary" type="button" hidden>Add this item</button>
       </section>
       <p id="manage-message" class="feedback" role="status" aria-live="polite"></p>
-      <div id="manage-empty" class="empty-state standalone"><span class="empty-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-box"></use></svg></span><h2>Your item workspace</h2><p>Find an item above, or choose Manage in the inventory table.</p><span class="empty-detail">Stock movements &nbsp;&middot;&nbsp; Item details &nbsp;&middot;&nbsp; Full history</span></div>
+      <div id="manage-empty" class="empty-state standalone"><span class="empty-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-box"></use></svg></span><h2>Your item workspace</h2><p id="manage-empty-help">Find an item above, or choose Manage in the inventory table.</p><span id="manage-empty-detail" class="empty-detail">Stock movements &nbsp;&middot;&nbsp; Item details &nbsp;&middot;&nbsp; Full history</span></div>
       <section id="item-workspace" class="surface" aria-label="Selected item" hidden>
         <div class="item-summary"><div class="item-identity"><p id="selected-sku" class="sku-label"></p><h2 id="selected-name"></h2><span id="selected-status" class="badge"></span></div><div class="stock-summary"><span id="selected-quantity"></span><small>units on hand</small></div><button id="refresh-selected" class="secondary small" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>Refresh item</button></div>
         <p id="archived-notice" class="context-message" hidden>This item is archived. Restore it in Details to edit it or record stock.</p>
         <div class="sub-tabs" role="tablist" aria-label="Item actions">
-          <button id="tab-stock" type="button" role="tab" data-subtab="stock" aria-controls="section-stock" aria-selected="true" tabindex="0">Stock movement</button>
+          <button id="tab-stock" class="write-only" type="button" role="tab" data-subtab="stock" aria-controls="section-stock" aria-selected="true" tabindex="0">Stock movement</button>
           <button id="tab-details" type="button" role="tab" data-subtab="details" aria-controls="section-details" aria-selected="false" tabindex="-1">Details</button>
           <button id="tab-history" type="button" role="tab" data-subtab="history" aria-controls="section-history" aria-selected="false" tabindex="-1">History</button>
         </div>
@@ -102,18 +128,44 @@
           </fieldset></form><p id="movement-message" class="feedback" role="status" aria-live="polite"></p>
         </section>
         <section id="section-details" class="workspace-body" role="tabpanel" aria-labelledby="tab-details" hidden>
-          <div class="section-intro"><h3>Item details</h3><p>Change stock through movements. The SKU stays fixed.</p></div>
+          <div class="section-intro"><h3>Item details</h3><p id="details-intro">Change stock through movements. The SKU stays fixed.</p></div>
           <div id="saved-conversion" class="saved-price"></div>
-          <form id="edit-form" class="narrow-form"><fieldset id="edit-fields" disabled><legend class="sr-only">Edit item details</legend><div class="field-grid"><label class="full">Item name<input name="name" required maxlength="200"></label><label>Minimum stock<input name="minimum_stock" type="number" min="0" max="2147483647" step="1" required></label><label>Unit cost (USD)<input name="unit_cost" type="number" min="0" max="9999999999.99" step="0.01" required></label></div><div id="edit-conversion" class="conversion-box" aria-live="polite"></div><div class="form-actions"><button type="submit">Save details</button></div></fieldset></form>
-          <div class="archive-row"><div><h3 id="archive-title">Archive item</h3><p id="archive-help">Only items with zero stock can be archived. History is preserved.</p></div><button id="archive-item" class="secondary danger" type="button" disabled>Archive item</button></div><p id="edit-message" class="feedback" role="status" aria-live="polite"></p>
+          <dl id="readonly-details" class="readonly-details read-only-only" hidden><dt>Item name</dt><dd id="readonly-name"></dd><dt>Minimum stock</dt><dd id="readonly-minimum"></dd></dl>
+          <form id="edit-form" class="narrow-form write-only"><fieldset id="edit-fields" disabled><legend class="sr-only">Edit item details</legend><div class="field-grid"><label class="full">Item name<input name="name" required maxlength="200"></label><label>Minimum stock<input name="minimum_stock" type="number" min="0" max="2147483647" step="1" required></label><label>Unit cost (USD)<input name="unit_cost" type="number" min="0" max="9999999999.99" step="0.01" required></label></div><div id="edit-conversion" class="conversion-box" aria-live="polite"></div><div class="form-actions"><button type="submit">Save details</button></div></fieldset></form>
+          <div class="archive-row write-only"><div><h3 id="archive-title">Archive item</h3><p id="archive-help">Only items with zero stock can be archived. History is preserved.</p></div><button id="archive-item" class="secondary danger" type="button" disabled>Archive item</button></div><p id="edit-message" class="feedback" role="status" aria-live="polite"></p>
         </section>
         <section id="section-history" role="tabpanel" aria-labelledby="tab-history" hidden>
           <div class="history-heading"><h3>Movement history</h3><span>Times shown in your local time</span></div>
-          <div class="table-wrap" tabindex="0" role="region" aria-label="Stock movement history"><table class="history-table"><caption class="sr-only">Stock movement dates, quantity changes, and reasons</caption><thead><tr><th scope="col">Date / time</th><th scope="col" class="numeric">Change</th><th scope="col">Reason</th></tr></thead><tbody id="history"></tbody></table></div><p id="history-message" class="list-message" role="status" aria-live="polite"></p>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Stock movement history"><table class="history-table"><caption class="sr-only">Stock movement dates, quantity changes, reasons, and who recorded them</caption><thead><tr><th scope="col">Date / time</th><th scope="col" class="numeric">Change</th><th scope="col">Reason</th><th scope="col">Recorded by</th></tr></thead><tbody id="history"></tbody></table></div><p id="history-message" class="list-message" role="status" aria-live="polite"></p>
           <div class="table-footer"><span id="history-page">Page 1</span><div class="pagination"><button id="history-previous" class="secondary small" type="button" disabled>Previous</button><button id="history-next" class="secondary small" type="button" disabled>Next</button></div></div>
         </section>
       </section>
     </section>
+    <section id="panel-analytics" role="tabpanel" aria-labelledby="tab-analytics" hidden>
+      <div class="page-heading"><div><h1>Analytics</h1><p>Ready-made questions about your stock, answered from read-only inventory views. The written summary comes from a language model that runs on this computer.</p></div></div>
+      <section class="surface analytics-surface" aria-labelledby="analytics-questions-heading">
+        <div class="surface-heading"><div><h2 id="analytics-questions-heading">Choose a question</h2></div><span id="analytics-engine" class="table-note"></span></div>
+        <div class="analytics-body">
+          <p id="analytics-message" class="feedback" role="status" aria-live="polite">Loading analytics&hellip;</p>
+          <div id="analytics-questions" class="analytics-questions" role="group" aria-label="Ready-made questions"></div>
+        </div>
+      </section>
+      <section id="analytics-result" class="surface analytics-result" aria-labelledby="analytics-result-heading" aria-busy="false" hidden>
+        <div class="surface-heading"><div><h2 id="analytics-result-heading">Result</h2><p id="analytics-question"></p></div><span id="analytics-meta" class="table-note"></span></div>
+        <div class="analytics-body">
+          <section class="analytics-summary" aria-labelledby="analytics-summary-heading">
+            <h3 id="analytics-summary-heading">Summary <span id="analytics-source" class="source-badge"></span></h3>
+            <div id="analytics-summary" class="summary-text"></div>
+            <p id="analytics-caution" class="analytics-caution"></p>
+          </section>
+          <figure id="analytics-chart-wrap" class="analytics-chart" hidden><img id="analytics-chart" alt="" width="1100" height="500"><figcaption id="analytics-chart-caption"></figcaption></figure>
+          <div id="analytics-tables"></div>
+          <ul id="analytics-warnings" class="analytics-warnings" hidden></ul>
+          <details class="analytics-method"><summary>How this was calculated</summary><p id="analytics-method"></p><pre id="analytics-sql" tabindex="0"></pre></details>
+        </div>
+      </section>
+    </section>
+    </div>
     <footer><span>Stockroom</span><span>Inventory &amp; stock control</span></footer>
   </main>
 </body>

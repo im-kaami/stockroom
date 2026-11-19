@@ -26,6 +26,23 @@ when its role is listed in the manifest and the table it uses is in the manifest
 fingerprint; skipped checks are printed and recorded in the report. The restored
 database is always compared strictly with the manifest fingerprint.
 
+Authentication and analytics (backups taken after migrations 0002 and 0003): inventory_app
+may read app_users but not write, change a role or a password hash; session and throttle
+operations are allowed (rolled back); a movement without an actor fails with SQLSTATE
+23514 and an actor cannot be updated; restored auth_sessions and auth_login_throttle must
+hold zero rows; inventory_analytics reads only the two analytics views and cannot read
+other data, write or create anything, even after SET default_transaction_read_only = off.
+Backups taken after migration 0004 (auth_sessions.user_password_changed_at): inventory_app cannot update that
+column and cannot insert a session without it (23502). Three checks run as the admin identity (rolled back):
+changing an account's username or created_at and deleting an account must fail with SQLSTATE 23001, which proves
+the restored app_users trigger exists, is enabled and still has its body, whatever the manifest recorded.
+A manifest written before the fingerprint entry schema.routine_definitions existed (schema version 3) cannot
+hold it; the drill then prints 'NOT COMPARED' for that entry (see Get-FingerprintLegacyGaps) and compares
+everything else strictly. A schema-4 manifest gets no such allowance.
+Every non-admin role in the manifest is recreated NOLOGIN without password or role
+settings: the analytics login, password and limits are applied again with
+Set-AnalyticsAccess.ps1 -Enable and are not exercised by the drill.
+
 .PARAMETER BackupPath
 Dump file to restore (its .manifest.json must sit beside it). Default: the newest
 inventory-*.dump that has a manifest in backups/.
@@ -337,15 +354,35 @@ try {
             continue
         }
         $same = ($actual.Value.rows -eq $expected.Value.rows) -and ($actual.Value.sha256 -eq $expected.Value.sha256)
+        # Present only after migration 0002 (stock_movements): the hash of the five original columns.
+        $actualOriginal = $actual.Value.PSObject.Properties['original_columns_sha256']
+        $expectedOriginal = $expected.Value.PSObject.Properties['original_columns_sha256']
+        if (($null -ne $actualOriginal) -or ($null -ne $expectedOriginal)) {
+            $same = $same -and ($null -ne $actualOriginal) -and ($null -ne $expectedOriginal) -and ($actualOriginal.Value -eq $expectedOriginal.Value)
+        }
         Add-Check "Table ${tableName}: rows and data hash" $same "rows=$($actual.Value.rows) sha256=$($actual.Value.sha256)"
+    }
+    # Sessions and the sign-in throttle are left out of every backup, so a restored database has none.
+    $ephemeralTables = @(Get-EphemeralAuthTables $reference)
+    if ($ephemeralTables.Count -gt 0) {
+        $ephemeralCount = (Invoke-TargetSql -Sql ('SELECT ' + ((@($ephemeralTables | ForEach-Object { "(SELECT count(*) FROM public.$_)" })) -join ' + ') + ';')).StdOut.Trim()
+        Add-Check "Restored $($ephemeralTables -join ' and ') hold no rows (excluded from backups; every user is signed out)" ($ephemeralCount -eq '0') "rows=$ephemeralCount"
     }
     $mismatch = [int]$targetFingerprint.invariants.items_where_quantity_differs_from_movement_sum
     Add-Check 'Every item quantity equals the sum of its movements' ($mismatch -eq 0) "mismatches=$mismatch; total quantity=$($targetFingerprint.invariants.items_total_quantity), total movements=$($targetFingerprint.invariants.movements_total_change)"
     $targetSequences = @($targetFingerprint.sequences) -join '; '
     $referenceSequences = @($reference.sequences) -join '; '
     Add-Check 'Identity sequence state' ($targetSequences -ceq $referenceSequences) $targetSequences
+    # Entries that only newer fingerprints contain (see Get-FingerprintLegacyGaps): an older manifest cannot
+    # hold them, so they are reported but not compared. A manifest that has them is compared strictly.
+    $legacyGaps = @(Get-FingerprintLegacyGaps -Expected $reference -Actual $targetFingerprint)
+    $report.legacyManifestEntriesNotCompared = $legacyGaps
     foreach ($section in $targetFingerprint.schema.PSObject.Properties) {
         $expectedSection = $reference.schema.PSObject.Properties[$section.Name]
+        if ($null -eq $expectedSection -and ($legacyGaps -contains $section.Name)) {
+            Add-Check "Schema: $($section.Name)" $true "NOT COMPARED: this older manifest (before schema version 4) does not record it; the restored database reports $(@($section.Value).Count) entries. Trigger state is still proven by the admin identity checks in step 6"
+            continue
+        }
         $expectedText = if ($null -eq $expectedSection) { '<missing>' } else { (@($expectedSection.Value) -join "`n") }
         $same = ((@($section.Value) -join "`n") -ceq $expectedText)
         Add-Check "Schema: $($section.Name)" $same "$(@($section.Value).Count) entries"
@@ -356,9 +393,33 @@ try {
     # Each check names the roles it needs and the tables it touches. It runs only if every
     # named role is in the manifest roles and every named table is in the manifest fingerprint.
     $manifestRoles = @($manifest.roles | ForEach-Object { [string]$_.name })
+    # 'Tables' of a check may name any relation in the backup: hashed tables, tables whose rows are not
+    # hashed (auth_sessions, auth_login_throttle) and analytics views ('analytics.<name>'). Columns are
+    # 'relation.column'. For an older backup these lists hold exactly what they held before.
     $manifestTables = @($manifest.sourceFingerprint.tables.PSObject.Properties.Name)
+    $manifestColumns = @()
+    foreach ($line in @($manifest.sourceFingerprint.schema.columns)) {
+        $qualified = ([string]$line).Split('|')[0]
+        $manifestColumns += $qualified
+        $relation = $qualified.Split('.')[0]
+        if ($manifestTables -notcontains $relation) { $manifestTables += $relation }
+    }
+    $analyticsColumns = $manifest.sourceFingerprint.schema.PSObject.Properties['analytics_columns']
+    if ($null -ne $analyticsColumns) {
+        foreach ($line in @($analyticsColumns.Value)) {
+            $relation = 'analytics.' + ([string]$line).Split('|')[0].Split('.')[0]
+            if ($manifestTables -notcontains $relation) { $manifestTables += $relation }
+        }
+    }
     $rows = @{}
-    foreach ($tableName in $manifestTables) { $rows[$tableName] = $manifest.sourceFingerprint.tables.PSObject.Properties[$tableName].Value.rows }
+    foreach ($tableName in @($manifest.sourceFingerprint.tables.PSObject.Properties.Name)) { $rows[$tableName] = $manifest.sourceFingerprint.tables.PSObject.Properties[$tableName].Value.rows }
+    # Since migration 0004 every session row carries the password revision it was created from
+    # (auth_sessions.user_password_changed_at, NOT NULL, no default). A backup from schema version 3 has no
+    # such column, so the session statements below name it only when the backup has it.
+    $hasRevision = $manifestColumns -contains 'auth_sessions.user_password_changed_at'
+    $revisionName = if ($hasRevision) { ', user_password_changed_at' } else { '' }
+    $revisionFromUser = if ($hasRevision) { ', u.password_changed_at' } else { '' }
+    $revisionNow = if ($hasRevision) { ', now()' } else { '' }
     $checks = @(
         @{ Role = 'inventory_app'; Tables = @('items'); Name = 'reads items'; Sql = 'SELECT count(*) FROM public.items'; Expect = 'line'; Rows = 'items' },
         @{ Role = 'inventory_app'; Tables = @('stock_movements'); Name = 'reads stock_movements'; Sql = 'SELECT count(*) FROM public.stock_movements'; Expect = 'line'; Rows = 'stock_movements' },
@@ -382,7 +443,67 @@ try {
         @{ Role = 'inventory_learning'; Tables = @('learning_notes'); Name = 'reads learning_notes'; Sql = 'SELECT count(*) FROM public.learning_notes'; Expect = 'line'; Rows = 'learning_notes' },
         @{ Role = 'inventory_learning'; Tables = @('items'); Name = 'cannot read items'; Sql = 'SELECT count(*) FROM public.items'; Expect = 'denied' },
         @{ Role = 'inventory_learning'; Tables = @('stock_movements'); Name = 'cannot read stock_movements'; Sql = 'SELECT count(*) FROM public.stock_movements'; Expect = 'denied' },
-        @{ Role = 'inventory_learning'; Tables = @('learning_notes'); Name = 'cannot write learning_notes'; Sql = "INSERT INTO public.learning_notes SELECT 999, 'x' WHERE false"; Expect = 'denied' }
+        @{ Role = 'inventory_learning'; Tables = @('learning_notes'); Name = 'cannot write learning_notes'; Sql = "INSERT INTO public.learning_notes SELECT 999, 'x' WHERE false"; Expect = 'denied' },
+
+        # ---- accounts, sessions, throttle (migration 0002) ----
+        @{ Role = 'inventory_app'; Tables = @('app_users'); Name = 'reads app_users'; Sql = 'SELECT count(*) FROM public.app_users'; Expect = 'line'; Rows = 'app_users' },
+        @{ Role = 'inventory_app'; Tables = @('app_users'); Name = 'cannot insert app_users'; Sql = "INSERT INTO public.app_users (username, display_name, role, password_hash) SELECT 'drill', 'Drill', 'viewer', 'x' WHERE false"; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('app_users'); Name = 'cannot update app_users.role'; Sql = "UPDATE public.app_users SET role = 'operator' WHERE false"; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('app_users'); Name = 'cannot update app_users.password_hash'; Sql = "UPDATE public.app_users SET password_hash = 'x' WHERE false"; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('app_users'); Name = 'cannot update app_users.disabled'; Sql = 'UPDATE public.app_users SET disabled = false WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('app_users'); Name = 'cannot delete app_users'; Sql = 'DELETE FROM public.app_users WHERE false'; Expect = 'denied' },
+        # Even the admin identity (rolled back) cannot rewrite or delete an account: the trigger from migration 0002
+        # raises restrict_violation (23001). If the restored trigger were disabled or its body changed, these succeed
+        # and the checks fail, so they prove the trigger is present, enabled and effective in the restored database.
+        @{ Role = 'inventory_admin'; Tables = @('app_users'); RequireRows = @('app_users'); Name = 'cannot change an account username (trigger, 23001)'
+           Sql = "UPDATE public.app_users SET username = CASE WHEN username LIKE 'a%' THEN 'b' || substr(username, 2) ELSE 'a' || substr(username, 2) END WHERE id = (SELECT min(id) FROM public.app_users)"; Expect = 'state'; State = '23001' },
+        @{ Role = 'inventory_admin'; Tables = @('app_users'); RequireRows = @('app_users'); Name = 'cannot change an account created_at (trigger, 23001)'
+           Sql = "UPDATE public.app_users SET created_at = created_at + interval '1 second' WHERE id = (SELECT min(id) FROM public.app_users)"; Expect = 'state'; State = '23001' },
+        @{ Role = 'inventory_admin'; Tables = @('app_users'); RequireRows = @('app_users'); Name = 'cannot delete an account (trigger, 23001)'
+           Sql = 'DELETE FROM public.app_users WHERE id = (SELECT min(id) FROM public.app_users)'; Expect = 'state'; State = '23001' },
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions', 'app_users'); RequireRows = @('app_users'); Name = 'session lifecycle: insert, touch last_seen_at, delete (allowed, rolled back)'
+           Sql = "INSERT INTO public.auth_sessions (token_hash, user_id, csrf_token, expires_at$revisionName) SELECT decode(repeat('ab', 32), 'hex'), u.id, repeat('c', 32), now() + interval '1 hour'$revisionFromUser FROM (SELECT id, password_changed_at FROM public.app_users ORDER BY id LIMIT 1) u;`nUPDATE public.auth_sessions SET last_seen_at = now() WHERE token_hash = decode(repeat('ab', 32), 'hex');`nDELETE FROM public.auth_sessions WHERE token_hash = decode(repeat('ab', 32), 'hex')"; Expect = 'line'; Line = '^DELETE 1$' },
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions'); Name = 'inserts auth_sessions (allowed; no row inserted)'; Sql = "INSERT INTO public.auth_sessions (token_hash, user_id, csrf_token, expires_at$revisionName) SELECT decode(repeat('ab', 32), 'hex'), 1, repeat('c', 32), now()$revisionNow WHERE false"; Expect = 'line'; Line = '^INSERT 0 0$' },
+        # Migration 0004: the session's password revision is written at INSERT only, and is mandatory.
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions'); Columns = @('auth_sessions.user_password_changed_at'); Name = 'cannot update auth_sessions.user_password_changed_at'; Sql = 'UPDATE public.auth_sessions SET user_password_changed_at = now() WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions', 'app_users'); Columns = @('auth_sessions.user_password_changed_at'); RequireRows = @('app_users'); Name = 'cannot create a session without a password revision (23502)'
+           Sql = "INSERT INTO public.auth_sessions (token_hash, user_id, csrf_token, expires_at) SELECT decode(repeat('ab', 32), 'hex'), u.id, repeat('c', 32), now() + interval '1 hour' FROM (SELECT id FROM public.app_users ORDER BY id LIMIT 1) u"; Expect = 'state'; State = '23502' },
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions'); Name = 'updates auth_sessions.last_seen_at (allowed; no row)'; Sql = 'UPDATE public.auth_sessions SET last_seen_at = now() WHERE false'; Expect = 'line'; Line = '^UPDATE 0$' },
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions'); Name = 'deletes auth_sessions (allowed; no row)'; Sql = 'DELETE FROM public.auth_sessions WHERE false'; Expect = 'line'; Line = '^DELETE 0$' },
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions'); Name = 'cannot update auth_sessions.expires_at'; Sql = 'UPDATE public.auth_sessions SET expires_at = now() WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions'); Name = 'cannot update auth_sessions.user_id'; Sql = 'UPDATE public.auth_sessions SET user_id = user_id WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('auth_sessions'); Name = 'cannot update auth_sessions.csrf_token'; Sql = "UPDATE public.auth_sessions SET csrf_token = 'x' WHERE false"; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('auth_login_throttle'); Name = 'throttle lifecycle: insert, update counters, delete (allowed, rolled back)'
+           Sql = "INSERT INTO public.auth_login_throttle (username_key, failure_count, window_started_at) VALUES ('drill-user', 1, now());`nUPDATE public.auth_login_throttle SET failure_count = 2, window_started_at = now(), locked_until = now() + interval '1 minute' WHERE username_key = 'drill-user';`nDELETE FROM public.auth_login_throttle WHERE username_key = 'drill-user'"; Expect = 'line'; Line = '^DELETE 1$' },
+        @{ Role = 'inventory_app'; Tables = @('auth_login_throttle'); Name = 'cannot update auth_login_throttle.username_key'; Sql = "UPDATE public.auth_login_throttle SET username_key = 'x' WHERE false"; Expect = 'denied' },
+
+        # ---- movement actor (migration 0002). Explicit ids keep the identity sequence untouched. ----
+        @{ Role = 'inventory_app'; Tables = @('stock_movements'); Columns = @('stock_movements.actor_user_id'); Name = 'cannot insert a movement without an actor (23514)'
+           Sql = "INSERT INTO public.stock_movements (id, item_id, change, reason) OVERRIDING SYSTEM VALUE VALUES (-1, -1, 1, 'drill actorless')"; Expect = 'state'; State = '23514' },
+        @{ Role = 'inventory_app'; Tables = @('stock_movements'); Columns = @('stock_movements.actor_user_id'); Name = 'cannot insert actor_user_id without actor_username (23514)'
+           Sql = "INSERT INTO public.stock_movements (id, item_id, change, reason, actor_user_id) OVERRIDING SYSTEM VALUE VALUES (-1, -1, 1, 'drill half actor', 1)"; Expect = 'state'; State = '23514' },
+        @{ Role = 'inventory_app'; Tables = @('stock_movements', 'items', 'app_users'); Columns = @('stock_movements.actor_user_id'); RequireRows = @('items', 'app_users'); Name = 'inserts a movement with a valid actor (allowed, rolled back)'
+           Sql = "INSERT INTO public.stock_movements (id, item_id, change, reason, actor_user_id, actor_username) OVERRIDING SYSTEM VALUE SELECT -1, (SELECT min(id) FROM public.items), 1, 'drill actor', u.id, u.username FROM public.app_users u ORDER BY u.id LIMIT 1"; Expect = 'line'; Line = '^INSERT 0 1$' },
+        @{ Role = 'inventory_app'; Tables = @('stock_movements', 'items', 'app_users'); Columns = @('stock_movements.actor_user_id'); RequireRows = @('items', 'app_users'); Name = 'cannot forge actor_username for an actor (23503)'
+           Sql = "INSERT INTO public.stock_movements (id, item_id, change, reason, actor_user_id, actor_username) OVERRIDING SYSTEM VALUE SELECT -1, (SELECT min(id) FROM public.items), 1, 'drill forged', u.id, 'someone-else' FROM public.app_users u ORDER BY u.id LIMIT 1"; Expect = 'state'; State = '23503' },
+        @{ Role = 'inventory_app'; Tables = @('stock_movements'); Columns = @('stock_movements.actor_user_id'); Name = 'cannot update the actor of a movement'; Sql = 'UPDATE public.stock_movements SET actor_user_id = NULL WHERE false'; Expect = 'denied' },
+
+        # ---- analytics role and views (migration 0003) ----
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock'); Name = 'reads analytics.item_stock'; Sql = 'SELECT count(*) FROM analytics.item_stock'; Expect = 'line'; Rows = 'items' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.stock_movement_daily'); Name = 'reads analytics.stock_movement_daily'; Sql = 'SELECT count(*) FROM analytics.stock_movement_daily'; Expect = 'line'; Line = '^\d+$' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock', 'items'); Name = 'cannot read public.items'; Sql = 'SELECT count(*) FROM public.items'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock', 'stock_movements'); Name = 'cannot read public.stock_movements'; Sql = 'SELECT count(*) FROM public.stock_movements'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock', 'app_users'); Name = 'cannot read public.app_users'; Sql = 'SELECT count(*) FROM public.app_users'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock', 'auth_sessions'); Name = 'cannot read public.auth_sessions'; Sql = 'SELECT count(*) FROM public.auth_sessions'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock', 'auth_login_throttle'); Name = 'cannot read public.auth_login_throttle'; Sql = 'SELECT count(*) FROM public.auth_login_throttle'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock', 'schema_migrations'); Name = 'cannot read public.schema_migrations'; Sql = 'SELECT count(*) FROM public.schema_migrations'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock', 'learning_notes'); Name = 'cannot read public.learning_notes'; Sql = 'SELECT count(*) FROM public.learning_notes'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock', 'items'); Name = 'cannot insert into public.items'; Sql = "INSERT INTO public.items (sku, name, unit_cost) SELECT 'DRILL', 'Drill', 0 WHERE false"; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock'); Name = 'cannot update through analytics.item_stock'; Sql = "UPDATE analytics.item_stock SET name = 'x' WHERE false"; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock'); Name = 'cannot create a table in public, even after SET default_transaction_read_only = off'; Sql = 'SET default_transaction_read_only = off;' + "`n" + 'CREATE TABLE public.drill_must_fail (i integer)'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock'); Name = 'cannot create a table in analytics, even after SET default_transaction_read_only = off'; Sql = 'SET default_transaction_read_only = off;' + "`n" + 'CREATE TABLE analytics.drill_must_fail (i integer)'; Expect = 'denied' },
+        @{ Role = 'inventory_analytics'; Tables = @('analytics.item_stock'); Name = 'cannot create a schema'; Sql = 'CREATE SCHEMA drill_must_fail'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('analytics.item_stock'); Name = 'cannot read analytics.item_stock'; Sql = 'SELECT count(*) FROM analytics.item_stock'; Expect = 'denied' }
     )
     $roleResults = @()
     $skippedChecks = @()
@@ -390,15 +511,21 @@ try {
         $missing = @()
         if ($manifestRoles -notcontains $check.Role) { $missing += "role $($check.Role)" }
         foreach ($need in $check.Tables) { if ($manifestTables -notcontains $need) { $missing += "table $need" } }
+        if ($check.ContainsKey('Columns')) {
+            foreach ($need in $check.Columns) { if ($manifestColumns -notcontains $need) { $missing += "column $need" } }
+        }
         if ($missing.Count -gt 0) {
             Write-Host ("  [SKIP] {0} {1} - not in the backup: {2}" -f $check.Role, $check.Name, ($missing -join ', '))
             $skippedChecks += [ordered]@{ role = $check.Role; check = $check.Name; reason = "not in the backup: $($missing -join ', ')" }
             continue
         }
-        if ($check.ContainsKey('RequireRows') -and [int]$rows[$check.RequireRows] -lt 1) {
-            Write-Host ("  [SKIP] {0} {1} - {2} has no rows to update" -f $check.Role, $check.Name, $check.RequireRows)
-            $skippedChecks += [ordered]@{ role = $check.Role; check = $check.Name; reason = "$($check.RequireRows) has no rows" }
-            continue
+        if ($check.ContainsKey('RequireRows')) {
+            $empty = @($check.RequireRows | Where-Object { [int]$rows[$_] -lt 1 })
+            if ($empty.Count -gt 0) {
+                Write-Host ("  [SKIP] {0} {1} - {2} has no rows to use" -f $check.Role, $check.Name, ($empty -join ', '))
+                $skippedChecks += [ordered]@{ role = $check.Role; check = $check.Name; reason = "$($empty -join ', ') has no rows" }
+                continue
+            }
         }
         if ($check.ContainsKey('GrantTable')) {
             $grantPattern = '^' + [regex]::Escape($check.GrantTable) + '\|grantor=[^|]*\|grantee=' + [regex]::Escape($check.Role) + '\|SELECT\|'
@@ -409,9 +536,12 @@ try {
         $expectedLine = if ($check.ContainsKey('Rows')) { "^$($rows[$check.Rows])$" } elseif ($check.ContainsKey('Line')) { $check.Line } else { $null }
         $script = "BEGIN;`nSET LOCAL ROLE $($check.Role);`n$($check.Sql);`nROLLBACK;`n"
         $run = Invoke-TargetSql -AllowFailure -Sql $script -ExtraPsqlArguments @('-v', 'VERBOSITY=sqlstate')
-        if ($check.Expect -eq 'denied') {
-            $passed = ($run.ExitCode -ne 0) -and ($run.StdErr -match '42501')
-            $detail = if ($passed) { 'denied with SQLSTATE 42501' } else { "exit=$($run.ExitCode) $($run.StdErr)" }
+        if ($check.Expect -eq 'denied' -or $check.Expect -eq 'state') {
+            # 'denied' is a permission failure (42501); 'state' names another expected SQLSTATE.
+            $expectedState = if ($check.Expect -eq 'state') { $check.State } else { '42501' }
+            $passed = ($run.ExitCode -ne 0) -and ($run.StdErr -match $expectedState)
+            $verb = if ($check.Expect -eq 'denied') { 'denied' } else { 'failed' }
+            $detail = if ($passed) { "$verb with SQLSTATE $expectedState" } else { "exit=$($run.ExitCode) $($run.StdErr)" }
         }
         else {
             $passed = ($run.ExitCode -eq 0) -and (@($run.StdOut -split "`n" | Where-Object { $_.Trim() -match $expectedLine }).Count -gt 0)

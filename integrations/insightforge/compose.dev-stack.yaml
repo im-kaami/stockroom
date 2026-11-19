@@ -1,0 +1,49 @@
+# Disposable Stockroom application (backend + frontend built from THIS working tree) on top of
+# the disposable dev database (compose.dev-db.yaml), so the analytics workflow can be tried
+# end to end in a browser without touching the live stack:
+#
+#   docker compose -p stockroom-insightforge-dev -f integrations/insightforge/compose.dev-db.yaml \
+#                  -f integrations/insightforge/compose.dev-stack.yaml up -d --build
+#
+# scripts/Start-InsightForge.ps1 -DevStack does exactly that. Only the frontend is published,
+# on 127.0.0.1:3110. The backend reaches InsightForge on the host through host.docker.internal.
+services:
+  backend:
+    build:
+      context: ../../backend
+    image: stockroom-insightforge-dev-backend
+    labels:
+      com.cloud-inventory.insightforge-disposable: "true"
+    environment:
+      DB_HOST: db
+      DB_NAME: inventory
+      DB_USER: inventory_app
+      DB_PASSWORD: ${DEV_APP_DB_PASSWORD:?set by scripts/Start-InsightForge.ps1}
+      AUTH_COOKIE_SECURE: "false"
+      AUTH_ALLOWED_ORIGINS: http://127.0.0.1:3110,http://localhost:3110
+    env_file:
+      - path: ../../.insightforge/stockroom-analytics.env
+        required: true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=8)"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ../../frontend
+    image: stockroom-insightforge-dev-frontend
+    labels:
+      com.cloud-inventory.insightforge-disposable: "true"
+    ports:
+      - "127.0.0.1:3110:80"
+    depends_on:
+      backend:
+        condition: service_healthy

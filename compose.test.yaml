@@ -46,6 +46,11 @@ services:
       DB_NAME: inventory
       DB_USER: inventory_app
       DB_PASSWORD: ${TEST_APP_DB_PASSWORD:?set by the runner}
+      # The test stack is plain http on an internal network, so the cookie is explicitly non-Secure.
+      # Browsers/verifiers address the internal frontend, so the request Origin they send is this
+      # fixed loopback value (a configured entry, not a bypass: any other Origin is refused).
+      AUTH_COOKIE_SECURE: "false"
+      AUTH_ALLOWED_ORIGINS: &test_auth_origin http://127.0.0.1:3190
     networks: [internal]
     depends_on:
       db:
@@ -88,7 +93,7 @@ services:
         WORKDIR /app
         COPY requirements.txt .
         RUN pip install --no-cache-dir -r requirements.txt
-        COPY main.py exchange.py test_support.py verify_*.py ./
+        COPY main.py analytics.py auth.py manage_users.py exchange.py test_support.py verify_*.py ./
         RUN useradd --create-home appuser
         USER appuser
     labels: *disposable
@@ -102,7 +107,9 @@ services:
       TEST_DB_MARKER: disposable-test:${TEST_PROJECT_NAME}
       TEST_API_BASE_URL: http://backend:8000
       TEST_PROXY_BASE_URL: http://frontend
-      TEST_EXPECTED_SCHEMA_VERSION: ${TEST_EXPECTED_SCHEMA_VERSION:-1}
+      # Send this as the Origin header on every unsafe request (it is the backend's allowed origin).
+      TEST_AUTH_ORIGIN: *test_auth_origin
+      TEST_EXPECTED_SCHEMA_VERSION: ${TEST_EXPECTED_SCHEMA_VERSION:-4}
     networks: [internal]
 
 networks:

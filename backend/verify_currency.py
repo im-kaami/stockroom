@@ -14,10 +14,14 @@ from unittest.mock import patch
 
 import test_support
 
-ctx = test_support.begin("verify_currency")
+ctx = test_support.begin("verify_currency", roles=["operator"])
 
 import exchange  # noqa: E402  (after the guard, which also imports main)
 import main  # noqa: E402
+
+# The route functions are called in-process, so they get the real operator account the way the
+# session dependency would hand it over.
+OPERATOR = ctx.auth_user("operator")
 
 
 def provider(eur="0.9", huf="350"):
@@ -66,7 +70,7 @@ class CurrencyChecks(unittest.TestCase):
         first, second = snapshots()
         sku = f"TEST-FX-{ctx.run_id}-{time.time_ns()}"
         with patch.object(main, "get_rates", return_value=first):
-            item = main.create_item(main.ItemCreate(sku=sku, name="Currency verification", unit_cost="10.00", initial_quantity=0, minimum_stock=2))
+            item = main.create_item(main.ItemCreate(sku=sku, name="Currency verification", unit_cost="10.00", initial_quantity=0, minimum_stock=2), user=OPERATOR)
         item_id = item["id"]
         try:
             self.assertEqual(item["cost_currency"], "USD")
@@ -85,14 +89,15 @@ class CurrencyChecks(unittest.TestCase):
                 self.assertEqual(recovered["fx_snapshot"], first)
             rows = main.list_items(out_of_stock=True, search=sku, limit=100, offset=0)
             self.assertEqual([r["id"] for r in rows], [item_id])
-            main.record_movement(item_id, main.MovementCreate(change=1, reason="Availability check"))
+            delivered = main.record_movement(item_id, main.MovementCreate(change=1, reason="Availability check"), user=OPERATOR)
+            self.assertEqual(delivered["movement"]["actor"], {"id": OPERATOR.id, "username": OPERATOR.username})
             self.assertEqual(main.list_items(out_of_stock=True, search=sku, limit=100, offset=0), [])
-            main.record_movement(item_id, main.MovementCreate(change=-1, reason="Finish availability check"))
+            main.record_movement(item_id, main.MovementCreate(change=-1, reason="Finish availability check"), user=OPERATOR)
         finally:
             main.set_archived(item_id, True)
         # A second item verifies creation succeeds without an internet rate.
         with patch.object(main, "get_rates", return_value=None):
-            offline = main.create_item(main.ItemCreate(sku=sku + "-OFF", name="Offline price verification", unit_cost="5.00"))
+            offline = main.create_item(main.ItemCreate(sku=sku + "-OFF", name="Offline price verification", unit_cost="5.00"), user=OPERATOR)
         self.assertIsNone(offline["fx_snapshot"])
         self.assertEqual(offline["cost_currency"], "USD")
         main.set_archived(offline["id"], True)

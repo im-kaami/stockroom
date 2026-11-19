@@ -1,0 +1,26 @@
+{
+  "connection_name": "stockroom",
+  "dataset_name": "Stockroom inventory analytics",
+  "schema": "analytics",
+  "tables": ["item_stock", "stock_movement_daily"],
+  "queries": [
+    {
+      "id": "low_stock",
+      "question": "Which items are low on stock?",
+      "description": "Active items with 0 < quantity <= minimum_stock, from analytics.item_stock (status 'low'), most below their minimum first.",
+      "sql": "SELECT sku || ' - ' || name AS item, quantity, minimum_stock, minimum_stock - quantity AS units_short FROM stockroom.item_stock WHERE status = 'low' ORDER BY units_short DESC, item"
+    },
+    {
+      "id": "out_of_stock",
+      "question": "Which items are out of stock?",
+      "description": "Active items with quantity 0, from analytics.item_stock (status 'out'); archived items are not listed.",
+      "sql": "SELECT sku || ' - ' || name AS item, minimum_stock, CAST(unit_cost AS DOUBLE) AS unit_cost FROM stockroom.item_stock WHERE status = 'out' ORDER BY item"
+    },
+    {
+      "id": "withdrawals_30d",
+      "question": "What were the biggest withdrawals in the last 30 days?",
+      "description": "Units withdrawn per item over the last 30 UTC days, from analytics.stock_movement_daily; top 10 items.",
+      "sql": "SELECT i.sku || ' - ' || i.name AS item, CAST(sum(d.issues) AS BIGINT) AS units_withdrawn, count(*) AS days_with_withdrawals FROM stockroom.stock_movement_daily d JOIN stockroom.item_stock i ON i.id = d.item_id WHERE d.issues > 0 AND d.day >= current_date - INTERVAL 30 DAY GROUP BY i.sku, i.name ORDER BY units_withdrawn DESC, item LIMIT 10"
+    }
+  ]
+}

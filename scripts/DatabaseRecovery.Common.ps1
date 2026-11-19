@@ -175,26 +175,88 @@ function Get-DatabaseFingerprint {
     return $fingerprint
 }
 
+function Get-OriginalMovementHash {
+    # Present only once stock_movements has the actor columns (migration 0002): the hash of the
+    # five original columns, equal to the older whole-row 'sha256' while the history is unchanged.
+    param([Parameter(Mandatory)]$Fingerprint)
+    $entry = $Fingerprint.tables.PSObject.Properties['stock_movements']
+    if ($null -eq $entry) { return $null }
+    $property = $entry.Value.PSObject.Properties['original_columns_sha256']
+    if ($null -eq $property) { return $null }
+    return [string]$property.Value
+}
+
+function Get-EphemeralAuthTables {
+    # Names of auth_sessions / auth_login_throttle when this fingerprint's schema contains them.
+    # Their rows are excluded from backups and from fingerprints; a recovery signs everybody out.
+    param([Parameter(Mandatory)]$Fingerprint)
+    $present = @()
+    foreach ($name in @('auth_sessions', 'auth_login_throttle')) {
+        if (@($Fingerprint.schema.columns | Where-Object { ([string]$_).StartsWith("$name.") }).Count -gt 0) { $present += $name }
+    }
+    return $present
+}
+
+# Entries of fingerprint.schema that exist only in fingerprints written after they were introduced
+# (database-fingerprint.sql reports routine_definitions only once public.app_users exists). A manifest
+# from before that (schema version 3 backups) cannot contain them.
+$script:LegacyOptionalSchemaKeys = @('routine_definitions')
+
+function Get-FingerprintLegacyGaps {
+    # Names of optional schema entries that the EXPECTED side (normally a backup manifest) cannot have
+    # because it predates them, while the ACTUAL side reports them. Those are the only entries that a
+    # comparison skips, and callers are expected to say so. Nothing is skipped when the expected
+    # fingerprint already carries auth_sessions.user_password_changed_at (migration 0004): every
+    # fingerprint written from then on includes the entries, so a missing one there is a difference.
+    param([Parameter(Mandatory)]$Expected, [Parameter(Mandatory)]$Actual)
+    $revisionColumn = @($Expected.schema.columns | Where-Object { ([string]$_).StartsWith('auth_sessions.user_password_changed_at|') }).Count -gt 0
+    if ($revisionColumn) { return @() }
+    $gaps = @()
+    foreach ($name in $script:LegacyOptionalSchemaKeys) {
+        if (($null -eq $Expected.schema.PSObject.Properties[$name]) -and ($null -ne $Actual.schema.PSObject.Properties[$name])) { $gaps += $name }
+    }
+    return $gaps
+}
+
 function ConvertTo-FingerprintMap {
     # Flattens the comparable parts of a fingerprint (not 'info' or 'coverage') into key -> string.
-    param([Parameter(Mandatory)]$Fingerprint)
+    # -OriginalMovementColumns compares stock_movements through the original-column hash only
+    # (used when exactly one side predates the actor columns). -SkipSchemaKeys leaves out the named
+    # entries of 'schema' (see Get-FingerprintLegacyGaps).
+    param([Parameter(Mandatory)]$Fingerprint, [switch]$OriginalMovementColumns, [string[]]$SkipSchemaKeys = @())
     $map = [ordered]@{}
     foreach ($table in $Fingerprint.tables.PSObject.Properties) {
         $map["table:$($table.Name):rows"] = [string]$table.Value.rows
+        if ($OriginalMovementColumns -and $table.Name -eq 'stock_movements') {
+            $original = Get-OriginalMovementHash $Fingerprint
+            $map["table:$($table.Name):original_columns_sha256"] = $(if ($null -ne $original) { $original } else { [string]$table.Value.sha256 })
+            continue
+        }
         $map["table:$($table.Name):sha256"] = [string]$table.Value.sha256
+        $originalHash = $table.Value.PSObject.Properties['original_columns_sha256']
+        if ($null -ne $originalHash) { $map["table:$($table.Name):original_columns_sha256"] = [string]$originalHash.Value }
     }
     foreach ($item in $Fingerprint.invariants.PSObject.Properties) { $map["invariant:$($item.Name)"] = [string]$item.Value }
     foreach ($item in $Fingerprint.database.PSObject.Properties) { $map["database:$($item.Name)"] = [string]$item.Value }
     $map['sequences'] = (@($Fingerprint.sequences) -join "`n")
-    foreach ($item in $Fingerprint.schema.PSObject.Properties) { $map["schema:$($item.Name)"] = (@($item.Value) -join "`n") }
+    foreach ($item in $Fingerprint.schema.PSObject.Properties) {
+        if ($SkipSchemaKeys -contains $item.Name) { continue }
+        $map["schema:$($item.Name)"] = (@($item.Value) -join "`n")
+    }
     return $map
 }
 
 function Compare-Fingerprint {
     # Returns a list of human-readable differences; empty means identical.
     param([Parameter(Mandatory)]$Expected, [Parameter(Mandatory)]$Actual)
-    $left = ConvertTo-FingerprintMap $Expected
-    $right = ConvertTo-FingerprintMap $Actual
+    # One side from before migration 0002 and one after: adding NULL columns changed the
+    # whole-row text of every stock_movements row, so compare the original five columns only.
+    $mixed = ($null -eq (Get-OriginalMovementHash $Expected)) -ne ($null -eq (Get-OriginalMovementHash $Actual))
+    # An expected side that predates an optional schema entry (an old manifest) is not compared for it;
+    # the other direction, and any manifest that has the entry, stay strict.
+    $legacyGaps = @(Get-FingerprintLegacyGaps -Expected $Expected -Actual $Actual)
+    $left = ConvertTo-FingerprintMap $Expected -OriginalMovementColumns:$mixed -SkipSchemaKeys $legacyGaps
+    $right = ConvertTo-FingerprintMap $Actual -OriginalMovementColumns:$mixed -SkipSchemaKeys $legacyGaps
     $differences = @()
     foreach ($key in (@($left.Keys) + @($right.Keys) | Select-Object -Unique)) {
         $a = if ($left.Contains($key)) { $left[$key] } else { '<missing>' }

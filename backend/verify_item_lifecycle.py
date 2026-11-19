@@ -1,14 +1,15 @@
-"""Edit/archive/restore checks through the frontend proxy of the disposable stack."""
+"""Edit/archive/restore checks through the frontend proxy of the disposable stack (signed in as the operator)."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import test_support
 
-ctx = test_support.begin("verify_item_lifecycle", urls=["TEST_PROXY_BASE_URL"])
+ctx = test_support.begin("verify_item_lifecycle", urls=["TEST_PROXY_BASE_URL"], roles=["operator"])
+operator = ctx.login("operator", ctx.proxy)  # the session cookie travels through the nginx proxy
 
 
 def request(method, path, body=None):
-    return test_support.http_json(ctx.proxy, method, "/api" + path, body)
+    return operator.call(method, "/api" + path, body)
 
 
 sku = "TEST-LIFE-" + ctx.run_id
@@ -56,13 +57,17 @@ state = request("GET", path)[1]
 assert (state["archived"] and state["quantity"] == 0) or (not state["archived"] and state["quantity"] == 1)
 history = request("GET", path + "/movements")[1]
 assert sum(row["change"] for row in history) == state["quantity"]
+assert all(row["actor"] and row["actor"]["username"] == operator.user["username"] for row in history), "every movement names the session user"
 if not state["archived"]:
     assert request("POST", path + "/movements", {"change": -1, "reason": "Finish lifecycle check"})[0] == 201
     assert request("POST", path + "/archive", {})[0] == 200
 for suffix, method, body in (("", "GET", None), ("", "PATCH", {"name": "Missing"}),
                               ("/archive", "POST", {}), ("/restore", "POST", {})):
     assert request(method, "/items/9223372036854775807" + suffix, body)[0] == 404
+old_cookies = dict(operator.cookies)
+assert operator.sign_out().status == 204
+assert operator.call("GET", "/api/items?limit=1", cookies=old_cookies)[0] == 401, "the signed-out session must be dead"
 test_support.finish(
     "verify_item_lifecycle",
-    "PASS: partial editing, input validation, immutable SKU/quantity, zero-stock archiving,",
-    "      history preservation, archive filtering, restore, concurrent archive/delivery, 404.")
+    "PASS: partial editing, input validation, immutable SKU/quantity, zero-stock archiving, history preservation,",
+    "      archive filtering, restore, concurrent archive/delivery, 404, all through the proxy with a cookie session.")
