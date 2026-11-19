@@ -18,15 +18,28 @@ guarantee: do not write to the database while a backup runs.
 Existing files in backups/ are never overwritten or deleted.
 No credentials are read or written.
 
+.PARAMETER ProjectName
+Compose project whose `db` container is backed up. Default: cloud-inventory.
+Lets an isolated test stack be backed up without touching the real one.
+
+.PARAMETER BackupDirectory
+Where the dump and manifest are written. Default: backups/ in the repository.
+
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Backup-Database.ps1
 #>
 [CmdletBinding()]
-param()
+param(
+    [string]$ProjectName = 'cloud-inventory',
+    [string]$BackupDirectory
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+# Capture before dot-sourcing: the shared file has its own script-scope $BackupDirectory default.
+$requestedBackupDirectory = $BackupDirectory
 . (Join-Path $PSScriptRoot 'DatabaseRecovery.Common.ps1')
+Set-RecoverySource -ProjectName $ProjectName -BackupDirectory $requestedBackupDirectory
 
 $totalTimer = [Diagnostics.Stopwatch]::StartNew()
 $suffix = New-RunSuffix
@@ -62,8 +75,7 @@ try {
     $sourceId = $source.Id
 
     Write-Host "Source: $sourceName ($($source.Id.Substring(0, 12))), image $($source.Image)"
-    Write-Host ("Rows before: items={0} stock_movements={1} learning_notes={2}" -f `
-            $fingerprintBefore.tables.items.rows, $fingerprintBefore.tables.stock_movements.rows, $fingerprintBefore.tables.learning_notes.rows)
+    Write-Host ("Rows before: {0}" -f (Format-TableCounts $fingerprintBefore))
 
     $dumpTimer = [Diagnostics.Stopwatch]::StartNew()
     $null = Invoke-Docker -Arguments @('exec', $source.Id, 'pg_dump', '-U', $script:DatabaseAdmin, '-d', $script:DatabaseName,
@@ -146,7 +158,9 @@ try {
     Write-Host "  TOC:      $tocEntries entries; $pgDumpVersion"
     Write-Host ("  Duration: pg_dump {0:N2}s, total {1:N2}s" -f $dumpTimer.Elapsed.TotalSeconds, $totalTimer.Elapsed.TotalSeconds)
     Write-Host '  Source unchanged during run (identity and fingerprint equal before/after).'
-    Write-Host '  Next: run scripts/Test-DatabaseRestore.ps1 to prove this backup restores.'
+    $nextHint = 'scripts/Test-DatabaseRestore.ps1'
+    if ($script:SourceComposeProject -ne 'cloud-inventory') { $nextHint += " -ProjectName $script:SourceComposeProject" }
+    Write-Host "  Next: run $nextHint -BackupPath `"$finalDump`" to prove this backup restores."
 }
 catch {
     Write-Host "BACKUP FAILED: $($_.Exception.Message)" -ForegroundColor Red

@@ -21,19 +21,52 @@ The live Compose database is only read (read-only SQL, plus `docker inspect`).
 Nothing is restored into it. Existing backups are never modified.
 Exit code 0 means every check passed; anything else is a failure.
 
+The role checks depend on what the backup actually contains: a check runs only
+when its role is listed in the manifest and the table it uses is in the manifest
+fingerprint; skipped checks are printed and recorded in the report. The restored
+database is always compared strictly with the manifest fingerprint.
+
 .PARAMETER BackupPath
 Dump file to restore (its .manifest.json must sit beside it). Default: the newest
 inventory-*.dump that has a manifest in backups/.
 
+.PARAMETER ProjectName
+Compose project whose `db` container is the live source. Default: cloud-inventory.
+The manifest must have been taken from the same project.
+
+.PARAMETER BackupDirectory
+Where backups are looked up (when -BackupPath is omitted) and the drill report is
+written. Default: backups/ in the repository.
+
+.PARAMETER AllowLiveDrift
+Default (off): the live source must equal the backup-time fingerprint, and the
+restored database must equal the live source. With this switch, a live source that
+has moved on since the backup (for example after a schema migration) only produces
+a warning, so an older backup can still be drilled. The restored database is still
+compared strictly with the backup manifest, the live source must still be unchanged
+by the drill itself, and the drill never claims the restored data matches the live
+source.
+
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-DatabaseRestore.ps1
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-DatabaseRestore.ps1 -BackupPath backups\inventory-<timestamp>.dump -AllowLiveDrift
 #>
 [CmdletBinding()]
-param([string]$BackupPath)
+param(
+    [string]$BackupPath,
+    [string]$ProjectName = 'cloud-inventory',
+    [string]$BackupDirectory,
+    [switch]$AllowLiveDrift
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+# Capture before dot-sourcing: the shared file has its own script-scope $BackupDirectory default.
+$requestedBackupDirectory = $BackupDirectory
 . (Join-Path $PSScriptRoot 'DatabaseRecovery.Common.ps1')
+Set-RecoverySource -ProjectName $ProjectName -BackupDirectory $requestedBackupDirectory
 
 $PurposeLabel = 'com.cloud-inventory.purpose'
 $PurposeValue = 'restore-drill'
@@ -147,7 +180,10 @@ try {
     if ($manifest.manifestVersion -ne 1) { throw "Unsupported manifest version $($manifest.manifestVersion)." }
     if ((Split-Path $dumpPath -Leaf) -ne [string]$manifest.dump.fileName) { throw 'The manifest names a different dump file.' }
     Write-Host "Backup: $dumpPath"
+    if ($AllowLiveDrift) { Write-Host '-AllowLiveDrift: live-source drift since the backup is tolerated; restored data is compared with the backup manifest only.' -ForegroundColor Yellow }
     Write-Host '1. Backup integrity'
+    $manifestProject = [string]$manifest.source.composeProject
+    if ($manifestProject -ne $script:SourceComposeProject) { throw "The backup was taken from Compose project '$manifestProject' but this drill's source is '$script:SourceComposeProject'. Pass -ProjectName." }
     Test-BackupIntegrity -DumpPath $dumpPath -Manifest $manifest
     Add-Check 'Dump size and SHA-256 match the manifest' $true "$($manifest.dump.sizeBytes) bytes, sha256 $($manifest.dump.sha256)"
 
@@ -180,7 +216,20 @@ try {
     Write-Host "  Source container $($source.Id.Substring(0, 12)), image $imageId"
     Write-Host "  $liveVersion"
     $driftFromBackup = @(Compare-Fingerprint $manifest.sourceFingerprint $sourceBeforeFingerprint)
-    Add-Check 'Live source equals the fingerprint recorded at backup time' ($driftFromBackup.Count -eq 0) ($driftFromBackup -join ' | ')
+    if ($AllowLiveDrift) {
+        # Warning only; nothing later compares the restored data with the live source.
+        if ($driftFromBackup.Count -gt 0) {
+            $shown = ($driftFromBackup -join ' | ')
+            if ($shown.Length -gt 1500) { $shown = $shown.Substring(0, 1500) + '...' }
+            Write-Host "  WARNING (allowed by -AllowLiveDrift): the live source differs from the backup in $($driftFromBackup.Count) fingerprint entries: $shown" -ForegroundColor Yellow
+        }
+        else { Write-Host '  -AllowLiveDrift is set; no live-versus-backup drift was found, but the live source is not used to judge the restore.' -ForegroundColor Yellow }
+    }
+    else {
+        Add-Check 'Live source equals the fingerprint recorded at backup time' ($driftFromBackup.Count -eq 0) ($driftFromBackup -join ' | ')
+    }
+    $report.allowLiveDrift = [bool]$AllowLiveDrift
+    $report.liveDriftEntries = $driftFromBackup.Count
     $report.source.imageId = $imageId
     $report.source.serverVersion = $liveVersion
     $report.source.imageMatchesManifest = ($imageId -eq [string]$manifest.source.imageId)
@@ -267,48 +316,97 @@ try {
     $targetFingerprint = Get-DatabaseFingerprint -Container $targetName
     $diffManifest = @(Compare-Fingerprint $manifest.sourceFingerprint $targetFingerprint)
     Add-Check 'Restored database equals the backup-time source fingerprint' ($diffManifest.Count -eq 0) ($diffManifest -join ' | ')
-    $diffLive = @(Compare-Fingerprint $sourceBeforeFingerprint $targetFingerprint)
-    Add-Check 'Restored database equals the live source fingerprint' ($diffLive.Count -eq 0) ($diffLive -join ' | ')
-    foreach ($table in $targetFingerprint.tables.PSObject.Properties) {
-        $expected = $sourceBeforeFingerprint.tables.($table.Name)
-        $same = ($table.Value.rows -eq $expected.rows) -and ($table.Value.sha256 -eq $expected.sha256)
-        Add-Check "Table $($table.Name): rows and data hash" $same "rows=$($table.Value.rows) sha256=$($table.Value.sha256)"
+    if ($AllowLiveDrift) {
+        Write-Host '  Restored data was not compared with the live source (-AllowLiveDrift); only with the backup manifest.' -ForegroundColor Yellow
+        $report.restoredMatchesLiveSource = 'not evaluated (-AllowLiveDrift)'
+    }
+    else {
+        $diffLive = @(Compare-Fingerprint $sourceBeforeFingerprint $targetFingerprint)
+        Add-Check 'Restored database equals the live source fingerprint' ($diffLive.Count -eq 0) ($diffLive -join ' | ')
+        $report.restoredMatchesLiveSource = ($diffLive.Count -eq 0)
+    }
+    # Per-table, sequence and schema detail is judged against the backup manifest (equal to
+    # the live source in strict mode, where that is checked above).
+    $reference = $manifest.sourceFingerprint
+    $tableNames = @(@($targetFingerprint.tables.PSObject.Properties.Name) + @($reference.tables.PSObject.Properties.Name) | Select-Object -Unique)
+    foreach ($tableName in $tableNames) {
+        $actual = $targetFingerprint.tables.PSObject.Properties[$tableName]
+        $expected = $reference.tables.PSObject.Properties[$tableName]
+        if ($null -eq $actual -or $null -eq $expected) {
+            Add-Check "Table ${tableName}: rows and data hash" $false 'present on only one side'
+            continue
+        }
+        $same = ($actual.Value.rows -eq $expected.Value.rows) -and ($actual.Value.sha256 -eq $expected.Value.sha256)
+        Add-Check "Table ${tableName}: rows and data hash" $same "rows=$($actual.Value.rows) sha256=$($actual.Value.sha256)"
     }
     $mismatch = [int]$targetFingerprint.invariants.items_where_quantity_differs_from_movement_sum
     Add-Check 'Every item quantity equals the sum of its movements' ($mismatch -eq 0) "mismatches=$mismatch; total quantity=$($targetFingerprint.invariants.items_total_quantity), total movements=$($targetFingerprint.invariants.movements_total_change)"
     $targetSequences = @($targetFingerprint.sequences) -join '; '
-    $sourceSequences = @($sourceBeforeFingerprint.sequences) -join '; '
-    Add-Check 'Identity sequence state' ($targetSequences -ceq $sourceSequences) $targetSequences
+    $referenceSequences = @($reference.sequences) -join '; '
+    Add-Check 'Identity sequence state' ($targetSequences -ceq $referenceSequences) $targetSequences
     foreach ($section in $targetFingerprint.schema.PSObject.Properties) {
-        $same = ((@($section.Value) -join "`n") -ceq (@($sourceBeforeFingerprint.schema.($section.Name)) -join "`n"))
+        $expectedSection = $reference.schema.PSObject.Properties[$section.Name]
+        $expectedText = if ($null -eq $expectedSection) { '<missing>' } else { (@($expectedSection.Value) -join "`n") }
+        $same = ((@($section.Value) -join "`n") -ceq $expectedText)
         Add-Check "Schema: $($section.Name)" $same "$(@($section.Value).Count) entries"
     }
 
     # ---- 6. Role permission checks inside the restored database ----------
     Write-Host '6. Role permissions in the restored database (each check rolled back)'
-    $itemRows = $targetFingerprint.tables.items.rows
-    $movementRows = $targetFingerprint.tables.stock_movements.rows
-    $noteRows = $targetFingerprint.tables.learning_notes.rows
+    # Each check names the roles it needs and the tables it touches. It runs only if every
+    # named role is in the manifest roles and every named table is in the manifest fingerprint.
+    $manifestRoles = @($manifest.roles | ForEach-Object { [string]$_.name })
+    $manifestTables = @($manifest.sourceFingerprint.tables.PSObject.Properties.Name)
+    $rows = @{}
+    foreach ($tableName in $manifestTables) { $rows[$tableName] = $manifest.sourceFingerprint.tables.PSObject.Properties[$tableName].Value.rows }
     $checks = @(
-        @{ Role = 'inventory_app'; Name = 'reads items'; Sql = 'SELECT count(*) FROM public.items'; Expect = 'line'; Line = "^$itemRows$" },
-        @{ Role = 'inventory_app'; Name = 'reads stock_movements'; Sql = 'SELECT count(*) FROM public.stock_movements'; Expect = 'line'; Line = "^$movementRows$" },
-        @{ Role = 'inventory_app'; Name = 'reads learning_notes'; Sql = 'SELECT count(*) FROM public.learning_notes'; Expect = 'line'; Line = "^$noteRows$" },
-        @{ Role = 'inventory_app'; Name = 'updates quantity (allowed, rolled back)'; Sql = 'UPDATE public.items SET quantity = quantity + 1 WHERE id = (SELECT min(id) FROM public.items)'; Expect = 'line'; Line = '^UPDATE 1$' },
-        @{ Role = 'inventory_app'; Name = 'inserts items (allowed; no row inserted)'; Sql = "INSERT INTO public.items (sku, name, unit_cost) SELECT 'DRILL', 'Drill', 0 WHERE false"; Expect = 'line'; Line = '^INSERT 0 0$' },
-        @{ Role = 'inventory_app'; Name = 'has USAGE on items_id_seq'; Sql = "SELECT has_sequence_privilege('inventory_app', 'public.items_id_seq', 'USAGE')"; Expect = 'line'; Line = '^t$' },
-        @{ Role = 'inventory_app'; Name = 'cannot update sku'; Sql = "UPDATE public.items SET sku = 'X' WHERE false"; Expect = 'denied' },
-        @{ Role = 'inventory_app'; Name = 'cannot delete items'; Sql = 'DELETE FROM public.items WHERE false'; Expect = 'denied' },
-        @{ Role = 'inventory_app'; Name = 'cannot delete stock_movements'; Sql = 'DELETE FROM public.stock_movements WHERE false'; Expect = 'denied' },
-        @{ Role = 'inventory_app'; Name = 'cannot update stock_movements'; Sql = 'UPDATE public.stock_movements SET change = 1 WHERE false'; Expect = 'denied' },
-        @{ Role = 'inventory_app'; Name = 'cannot write learning_notes'; Sql = "INSERT INTO public.learning_notes SELECT 999, 'x' WHERE false"; Expect = 'denied' },
-        @{ Role = 'inventory_app'; Name = 'cannot create tables'; Sql = 'CREATE TABLE public.drill_must_fail (i integer)'; Expect = 'denied' },
-        @{ Role = 'inventory_learning'; Name = 'reads learning_notes'; Sql = 'SELECT count(*) FROM public.learning_notes'; Expect = 'line'; Line = "^$noteRows$" },
-        @{ Role = 'inventory_learning'; Name = 'cannot read items'; Sql = 'SELECT count(*) FROM public.items'; Expect = 'denied' },
-        @{ Role = 'inventory_learning'; Name = 'cannot read stock_movements'; Sql = 'SELECT count(*) FROM public.stock_movements'; Expect = 'denied' },
-        @{ Role = 'inventory_learning'; Name = 'cannot write learning_notes'; Sql = "INSERT INTO public.learning_notes SELECT 999, 'x' WHERE false"; Expect = 'denied' }
+        @{ Role = 'inventory_app'; Tables = @('items'); Name = 'reads items'; Sql = 'SELECT count(*) FROM public.items'; Expect = 'line'; Rows = 'items' },
+        @{ Role = 'inventory_app'; Tables = @('stock_movements'); Name = 'reads stock_movements'; Sql = 'SELECT count(*) FROM public.stock_movements'; Expect = 'line'; Rows = 'stock_movements' },
+        # Legacy backups (taken before migration 0001) grant inventory_app SELECT on learning_notes; migrated
+        # databases revoke it on purpose. The expectation follows the grant recorded in the manifest ACL
+        # fingerprint, so a legacy backup must still allow the read and a migrated one must deny it.
+        @{ Role = 'inventory_app'; Tables = @('learning_notes'); Name = 'reads learning_notes'; Sql = 'SELECT count(*) FROM public.learning_notes'; Expect = 'line'; Rows = 'learning_notes'; GrantTable = 'learning_notes' },
+        @{ Role = 'inventory_app'; Tables = @('schema_migrations'); Name = 'reads schema_migrations'; Sql = 'SELECT count(*) FROM public.schema_migrations'; Expect = 'line'; Rows = 'schema_migrations' },
+        @{ Role = 'inventory_app'; Tables = @('items'); Name = 'updates quantity (allowed, rolled back)'; Sql = 'UPDATE public.items SET quantity = quantity + 1 WHERE id = (SELECT min(id) FROM public.items)'; Expect = 'line'; Line = '^UPDATE 1$'; RequireRows = 'items' },
+        @{ Role = 'inventory_app'; Tables = @('items'); Name = 'inserts items (allowed; no row inserted)'; Sql = "INSERT INTO public.items (sku, name, unit_cost) SELECT 'DRILL', 'Drill', 0 WHERE false"; Expect = 'line'; Line = '^INSERT 0 0$' },
+        @{ Role = 'inventory_app'; Tables = @('items'); Name = 'has USAGE on items_id_seq'; Sql = "SELECT has_sequence_privilege('inventory_app', 'public.items_id_seq', 'USAGE')"; Expect = 'line'; Line = '^t$' },
+        @{ Role = 'inventory_app'; Tables = @('items'); Name = 'cannot update sku'; Sql = "UPDATE public.items SET sku = 'X' WHERE false"; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('items'); Name = 'cannot delete items'; Sql = 'DELETE FROM public.items WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('stock_movements'); Name = 'cannot delete stock_movements'; Sql = 'DELETE FROM public.stock_movements WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('stock_movements'); Name = 'cannot update stock_movements'; Sql = 'UPDATE public.stock_movements SET change = 1 WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('learning_notes'); Name = 'cannot write learning_notes'; Sql = "INSERT INTO public.learning_notes SELECT 999, 'x' WHERE false"; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('schema_migrations'); Name = 'cannot insert into schema_migrations'; Sql = 'INSERT INTO public.schema_migrations SELECT * FROM public.schema_migrations WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('schema_migrations'); Name = 'cannot update schema_migrations'; Sql = 'UPDATE public.schema_migrations SET version = version WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @('schema_migrations'); Name = 'cannot delete from schema_migrations'; Sql = 'DELETE FROM public.schema_migrations WHERE false'; Expect = 'denied' },
+        @{ Role = 'inventory_app'; Tables = @(); Name = 'cannot create tables'; Sql = 'CREATE TABLE public.drill_must_fail (i integer)'; Expect = 'denied' },
+        @{ Role = 'inventory_learning'; Tables = @('learning_notes'); Name = 'reads learning_notes'; Sql = 'SELECT count(*) FROM public.learning_notes'; Expect = 'line'; Rows = 'learning_notes' },
+        @{ Role = 'inventory_learning'; Tables = @('items'); Name = 'cannot read items'; Sql = 'SELECT count(*) FROM public.items'; Expect = 'denied' },
+        @{ Role = 'inventory_learning'; Tables = @('stock_movements'); Name = 'cannot read stock_movements'; Sql = 'SELECT count(*) FROM public.stock_movements'; Expect = 'denied' },
+        @{ Role = 'inventory_learning'; Tables = @('learning_notes'); Name = 'cannot write learning_notes'; Sql = "INSERT INTO public.learning_notes SELECT 999, 'x' WHERE false"; Expect = 'denied' }
     )
     $roleResults = @()
+    $skippedChecks = @()
     foreach ($check in $checks) {
+        $missing = @()
+        if ($manifestRoles -notcontains $check.Role) { $missing += "role $($check.Role)" }
+        foreach ($need in $check.Tables) { if ($manifestTables -notcontains $need) { $missing += "table $need" } }
+        if ($missing.Count -gt 0) {
+            Write-Host ("  [SKIP] {0} {1} - not in the backup: {2}" -f $check.Role, $check.Name, ($missing -join ', '))
+            $skippedChecks += [ordered]@{ role = $check.Role; check = $check.Name; reason = "not in the backup: $($missing -join ', ')" }
+            continue
+        }
+        if ($check.ContainsKey('RequireRows') -and [int]$rows[$check.RequireRows] -lt 1) {
+            Write-Host ("  [SKIP] {0} {1} - {2} has no rows to update" -f $check.Role, $check.Name, $check.RequireRows)
+            $skippedChecks += [ordered]@{ role = $check.Role; check = $check.Name; reason = "$($check.RequireRows) has no rows" }
+            continue
+        }
+        if ($check.ContainsKey('GrantTable')) {
+            $grantPattern = '^' + [regex]::Escape($check.GrantTable) + '\|grantor=[^|]*\|grantee=' + [regex]::Escape($check.Role) + '\|SELECT\|'
+            $granted = @($manifest.sourceFingerprint.schema.relation_privileges | Where-Object { ([string]$_) -match $grantPattern }).Count -gt 0
+            if ($granted) { $check.Name = "$($check.Name) (legacy backup: SELECT granted in manifest)" }
+            else { $check.Expect = 'denied'; $check.Name = "cannot read $($check.GrantTable) (migrated backup: SELECT not granted in manifest)" }
+        }
+        $expectedLine = if ($check.ContainsKey('Rows')) { "^$($rows[$check.Rows])$" } elseif ($check.ContainsKey('Line')) { $check.Line } else { $null }
         $script = "BEGIN;`nSET LOCAL ROLE $($check.Role);`n$($check.Sql);`nROLLBACK;`n"
         $run = Invoke-TargetSql -AllowFailure -Sql $script -ExtraPsqlArguments @('-v', 'VERBOSITY=sqlstate')
         if ($check.Expect -eq 'denied') {
@@ -316,12 +414,13 @@ try {
             $detail = if ($passed) { 'denied with SQLSTATE 42501' } else { "exit=$($run.ExitCode) $($run.StdErr)" }
         }
         else {
-            $passed = ($run.ExitCode -eq 0) -and (@($run.StdOut -split "`n" | Where-Object { $_.Trim() -match $check.Line }).Count -gt 0)
+            $passed = ($run.ExitCode -eq 0) -and (@($run.StdOut -split "`n" | Where-Object { $_.Trim() -match $expectedLine }).Count -gt 0)
             $detail = if ($passed) { 'allowed' } else { "exit=$($run.ExitCode) out=$($run.StdOut) err=$($run.StdErr)" }
         }
         Add-Check "$($check.Role) $($check.Name)" $passed $detail
         $roleResults += [ordered]@{ role = $check.Role; check = $check.Name; expected = $check.Expect; passed = $passed }
     }
+    if ($roleResults.Count -eq 0) { Add-Check 'At least one role permission check ran' $false 'every check was skipped' }
     $afterChecks = Get-DatabaseFingerprint -Container $targetName
     $diffAfter = @(Compare-Fingerprint $targetFingerprint $afterChecks)
     Add-Check 'Restored database unchanged after the permission checks (all rolled back)' ($diffAfter.Count -eq 0) ($diffAfter -join ' | ')
@@ -332,6 +431,7 @@ try {
         tables = $targetFingerprint.tables; invariants = $targetFingerprint.invariants; sequences = $targetFingerprint.sequences
     }
     $report.roleChecks = $roleResults
+    $report.roleChecksSkipped = $skippedChecks
     $report.durations = [ordered]@{ targetInitSeconds = [math]::Round($initTimer.Elapsed.TotalSeconds, 2); restoreSeconds = [math]::Round($restoreTimer.Elapsed.TotalSeconds, 2) }
 }
 catch {

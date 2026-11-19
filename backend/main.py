@@ -14,6 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 app = FastAPI(title="Inventory learning API")
 logger = logging.getLogger("uvicorn.error")
 
+# Lowest database/migrations version this code needs; see scripts/Update-Database.ps1.
+REQUIRED_SCHEMA_VERSION = 1
+
 
 def connect():
     return psycopg.connect(
@@ -269,24 +272,31 @@ def live():
     return {"status": "alive"}
 
 
+def not_ready(code: str):
+    return JSONResponse(status_code=503, content={"status": "not_ready", "database": code})
+
+
 @app.get("/health/ready")
 def ready():
+    # Runs as the restricted application account, so it also proves that account can read
+    # the migration ledger and both inventory tables. Responses carry only a fixed code.
     try:
         with connect() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("SELECT note FROM public.learning_notes WHERE id = 1")
-                row = cursor.fetchone()
+                cursor.execute("SELECT max(version) AS version FROM public.schema_migrations")
+                schema_version = cursor.fetchone()["version"]
+                if schema_version is None or schema_version < REQUIRED_SCHEMA_VERSION:
+                    logger.warning("Database schema version %s is older than required %s", schema_version, REQUIRED_SCHEMA_VERSION)
+                    return not_ready("schema_outdated")
                 cursor.execute("SELECT id FROM public.items LIMIT 1")
                 cursor.execute("SELECT id FROM public.stock_movements LIMIT 1")
-                if row is None:
-                    return JSONResponse(
-                        status_code=503,
-                        content={"status": "not_ready", "database": "practice_record_missing"},
-                    )
-        return {"status": "ready", "database": "connected", "note": row["note"]}
-    except psycopg.Error:
-        logger.warning("Database readiness check failed")
-        return JSONResponse(
-            status_code=503,
-            content={"status": "not_ready", "database": "unavailable"},
-        )
+        return {"status": "ready", "database": "connected", "schema_version": schema_version}
+    except psycopg.errors.UndefinedTable:
+        logger.warning("Database readiness check failed: a required table is missing; run scripts/Update-Database.ps1 -Apply")
+        return not_ready("schema_missing")
+    except psycopg.errors.InsufficientPrivilege:
+        logger.warning("Database readiness check failed: the application account cannot read a required table")
+        return not_ready("schema_access_denied")
+    except psycopg.Error as error:
+        logger.warning("Database readiness check failed (%s)", type(error).__name__)
+        return not_ready("unavailable")

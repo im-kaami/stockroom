@@ -1,17 +1,33 @@
-﻿"""Verify caching, provider failure, recorded rates, and stock filtering."""
+"""Verify caching, provider failure, recorded rates, stock filtering and unlabelled legacy costs.
+
+Runs in-process against the disposable database (no network: the provider is patched).
+The legacy-cost case builds its own fixture row instead of assuming any pre-existing record.
+"""
 import io
 import json
+import sys
 import time
 import unittest
 from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
-import exchange
-import main
+
+import test_support
+
+ctx = test_support.begin("verify_currency")
+
+import exchange  # noqa: E402  (after the guard, which also imports main)
+import main  # noqa: E402
 
 
 def provider(eur="0.9", huf="350"):
     return io.BytesIO(json.dumps({"base": "USD", "date": str(date.today()), "rates": {"EUR": eur, "HUF": huf}}).encode())
+
+
+def snapshots():
+    first = {"base": "USD", "date": str(date.today()), "rates": {"EUR": "0.9", "HUF": "350"}, "source": "Verification fixture", "stale": False}
+    second = {**first, "rates": {"EUR": "0.8", "HUF": "320"}}
+    return first, second
 
 
 class CurrencyChecks(unittest.TestCase):
@@ -47,9 +63,8 @@ class CurrencyChecks(unittest.TestCase):
             self.assertIsNone(exchange.get_rates())
 
     def test_saved_price_snapshot_and_out_of_stock(self):
-        first = {"base": "USD", "date": str(date.today()), "rates": {"EUR": "0.9", "HUF": "350"}, "source": "Verification fixture", "stale": False}
-        second = {**first, "rates": {"EUR": "0.8", "HUF": "320"}}
-        sku = "TEST-FX-" + str(time.time_ns())
+        first, second = snapshots()
+        sku = f"TEST-FX-{ctx.run_id}-{time.time_ns()}"
         with patch.object(main, "get_rates", return_value=first):
             item = main.create_item(main.ItemCreate(sku=sku, name="Currency verification", unit_cost="10.00", initial_quantity=0, minimum_stock=2))
         item_id = item["id"]
@@ -73,8 +88,6 @@ class CurrencyChecks(unittest.TestCase):
             main.record_movement(item_id, main.MovementCreate(change=1, reason="Availability check"))
             self.assertEqual(main.list_items(out_of_stock=True, search=sku, limit=100, offset=0), [])
             main.record_movement(item_id, main.MovementCreate(change=-1, reason="Finish availability check"))
-            legacy = main.get_item(4)
-            self.assertIsNone(legacy["cost_currency"], "Existing user cost must retain its unknown currency")
         finally:
             main.set_archived(item_id, True)
         # A second item verifies creation succeeds without an internet rate.
@@ -84,5 +97,39 @@ class CurrencyChecks(unittest.TestCase):
         self.assertEqual(offline["cost_currency"], "USD")
         main.set_archived(offline["id"], True)
 
+    def test_legacy_cost_keeps_unknown_currency_until_confirmed(self):
+        _, second = snapshots()
+        sku = f"TEST-LEGACY-{ctx.run_id}"
+        # Controlled fixture: a row shaped like pre-currency data (no currency, no snapshot),
+        # inserted through the application account's own INSERT privilege.
+        with main.connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """INSERT INTO public.items (sku, name, quantity, minimum_stock, unit_cost)
+                    VALUES (%s, 'Legacy cost fixture', 0, 0, 7.00) RETURNING id""", (sku,))
+                legacy_id = cursor.fetchone()["id"]
+        try:
+            legacy = main.get_item(legacy_id)
+            self.assertIsNone(legacy["cost_currency"], "Existing cost must retain its unknown currency")
+            self.assertIsNone(legacy["fx_snapshot"])
+            with patch.object(main, "get_rates", return_value=second):
+                renamed = main.edit_item(legacy_id, main.ItemUpdate(name="Renamed legacy fixture"))
+                self.assertIsNone(renamed["cost_currency"], "Editing the name must not guess a currency")
+                self.assertIsNone(renamed["fx_snapshot"])
+                self.assertEqual(renamed["unit_cost"], Decimal("7.00"))
+                confirmed = main.edit_item(legacy_id, main.ItemUpdate(unit_cost="7.00"))
+                self.assertEqual(confirmed["cost_currency"], "USD", "Saving the cost confirms it is USD")
+                self.assertEqual(confirmed["fx_snapshot"], second)
+        finally:
+            main.set_archived(legacy_id, True)
 
-unittest.main()
+
+program = unittest.main(argv=["verify_currency", "-v"], exit=False)
+result = program.result
+if not result.wasSuccessful() or result.testsRun != 4 or result.skipped or result.expectedFailures:
+    print(f"verify_currency: run={result.testsRun} skipped={len(result.skipped)} failures={len(result.failures)} errors={len(result.errors)}", file=sys.stderr)
+    raise SystemExit(1)
+test_support.finish(
+    "verify_currency",
+    "PASS: rate cache/failure/recovery, invalid rates, saved snapshots, offline save, out-of-stock filter,",
+    "      unlabelled legacy cost (controlled fixture) stays unlabelled until the cost is confirmed.")

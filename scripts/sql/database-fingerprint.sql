@@ -5,14 +5,49 @@
 -- through Windows PowerShell 5.1.) Nothing is written: the transaction is
 -- READ ONLY and every value comes from a single REPEATABLE READ snapshot.
 --
--- The three data tables are hashed explicitly. 'coverage' lists any table or
--- schema this file does not hash, so a future table cannot be skipped silently.
+-- Hashed tables: items and stock_movements (required), plus two optional
+-- tables that are hashed only when they exist in public:
+--   learning_notes    legacy practice table (absent from fresh databases)
+--   schema_migrations migration ledger (absent before migrations are adopted)
+-- An absent optional table has no key under 'tables' (it is not reported as
+-- empty). A database with only the original three tables therefore yields
+-- exactly the same JSON shape and hashes as before the optional tables were
+-- introduced, so older backup manifests stay comparable.
+-- 'coverage' lists any table or schema this file does not hash, so a future
+-- table cannot be skipped silently.
 
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL TimeZone = 'UTC';
 SET LOCAL DateStyle = 'ISO, MDY';
 SET LOCAL IntervalStyle = 'postgres';
 SET LOCAL extra_float_digits = 1;
+
+SELECT EXISTS (SELECT 1 FROM pg_class
+               WHERE relnamespace = 'public'::regnamespace AND relname = 'learning_notes' AND relkind IN ('r', 'p')) AS has_notes,
+       EXISTS (SELECT 1 FROM pg_class
+               WHERE relnamespace = 'public'::regnamespace AND relname = 'schema_migrations' AND relkind IN ('r', 'p')) AS has_migrations
+\gset
+
+-- Same row hash formula as items and stock_movements (rows ordered by id).
+\if :has_notes
+SELECT jsonb_build_object('rows', count(*),
+           'sha256', encode(sha256(convert_to(coalesce(string_agg(t::text, E'\n' ORDER BY t.id), ''), 'UTF8')), 'hex'))::text AS notes_json
+FROM public.learning_notes t
+\gset
+\else
+\set notes_json null
+\endif
+
+-- The migration ledger has no fixed key column here, so rows are ordered by
+-- their text form (C collation).
+\if :has_migrations
+SELECT jsonb_build_object('rows', count(*),
+           'sha256', encode(sha256(convert_to(coalesce(string_agg(t::text, E'\n' ORDER BY (t::text) COLLATE "C"), ''), 'UTF8')), 'hex'))::text AS migrations_json
+FROM public.schema_migrations t
+\gset
+\else
+\set migrations_json null
+\endif
 
 WITH
 items_h AS (
@@ -24,11 +59,6 @@ movements_h AS (
     SELECT count(*) AS n,
            encode(sha256(convert_to(coalesce(string_agg(t::text, E'\n' ORDER BY t.id), ''), 'UTF8')), 'hex') AS h
     FROM public.stock_movements t
-),
-notes_h AS (
-    SELECT count(*) AS n,
-           encode(sha256(convert_to(coalesce(string_agg(t::text, E'\n' ORDER BY t.id), ''), 'UTF8')), 'hex') AS h
-    FROM public.learning_notes t
 ),
 rel AS (
     SELECT c.oid, c.relname, c.relkind, c.relowner, c.relacl
@@ -111,11 +141,12 @@ seq_state AS (
     WHERE q.schemaname = 'public'
 )
 SELECT jsonb_build_object(
-    'tables', jsonb_build_object(
+    'tables', jsonb_strip_nulls(jsonb_build_object(
         'items', jsonb_build_object('rows', (SELECT n FROM items_h), 'sha256', (SELECT h FROM items_h)),
         'stock_movements', jsonb_build_object('rows', (SELECT n FROM movements_h), 'sha256', (SELECT h FROM movements_h)),
-        'learning_notes', jsonb_build_object('rows', (SELECT n FROM notes_h), 'sha256', (SELECT h FROM notes_h))
-    ),
+        'learning_notes', :'notes_json'::jsonb,
+        'schema_migrations', :'migrations_json'::jsonb
+    )),
     'invariants', jsonb_build_object(
         'items_where_quantity_differs_from_movement_sum',
             (SELECT count(*) FROM public.items i
@@ -146,7 +177,7 @@ SELECT jsonb_build_object(
     'coverage', jsonb_build_object(
         'tables_not_hashed',
             (SELECT coalesce(jsonb_agg(relname ORDER BY relname COLLATE "C"), '[]'::jsonb)
-             FROM rel WHERE relkind IN ('r', 'p') AND relname NOT IN ('items', 'stock_movements', 'learning_notes')),
+             FROM rel WHERE relkind IN ('r', 'p') AND relname NOT IN ('items', 'stock_movements', 'learning_notes', 'schema_migrations')),
         'schemas_not_covered',
             (SELECT coalesce(jsonb_agg(nspname ORDER BY nspname COLLATE "C"), '[]'::jsonb)
              FROM pg_namespace

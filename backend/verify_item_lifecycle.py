@@ -1,28 +1,21 @@
-"""Exercise editing/archive/restore through the frontend proxy; retains an archived test item."""
-import json
+"""Edit/archive/restore checks through the frontend proxy of the disposable stack."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from uuid import uuid4
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+
+import test_support
+
+ctx = test_support.begin("verify_item_lifecycle", urls=["TEST_PROXY_BASE_URL"])
 
 
 def request(method, path, body=None):
-    req = Request("http://host.docker.internal:3100/api" + path,
-                  data=None if body is None else json.dumps(body).encode(),
-                  method=method, headers={"Content-Type": "application/json"})
-    try:
-        with urlopen(req, timeout=15) as response:
-            return response.status, json.load(response)
-    except HTTPError as error:
-        return error.code, json.load(error)
+    return test_support.http_json(ctx.proxy, method, "/api" + path, body)
 
 
-sku = "TEST-LIFE-" + uuid4().hex[:12].upper()
+sku = "TEST-LIFE-" + ctx.run_id
 payload = {"sku": sku, "name": "Lifecycle test item", "initial_quantity": 2,
            "minimum_stock": 1, "unit_cost": "2.50"}
 status, item = request("POST", "/items", payload)
-assert status == 201
+assert status == 201, (status, item)
 path = f'/items/{item["id"]}'
 status, edited = request("PATCH", path, {"name": "Edited lifecycle item", "unit_cost": "3.75", "minimum_stock": 2})
 assert status == 200 and edited["quantity"] == 2 and edited["unit_cost"] == "3.75"
@@ -41,18 +34,22 @@ assert request("PATCH", path, {"name": "Blocked"})[0] == 409
 assert request("POST", path + "/movements", {"change": 1, "reason": "Blocked"})[0] == 409
 assert request("POST", "/items", payload)[0] == 409  # SKU remains reserved.
 assert len(request("GET", path + "/movements")[1]) == 2
-assert not any(row["id"] == item["id"] for row in request("GET", "/items?limit=500")[1])
-assert any(row["id"] == item["id"] for row in request("GET", "/items?archived=true&limit=500")[1])
+assert not any(row["id"] == item["id"] for row in request("GET", "/items?limit=500&search=" + sku)[1])
+assert any(row["id"] == item["id"] for row in request("GET", "/items?archived=true&limit=500&search=" + sku)[1])
 assert request("POST", path + "/restore", {})[1]["archived"] is False
 assert request("POST", path + "/restore", {})[0] == 200
 assert request("PATCH", path, {"minimum_stock": 0})[0] == 200
 
 # An archive and a delivery racing on zero stock must not yield archived stock.
 barrier = Barrier(2)
+
+
 def race(action):
     barrier.wait(timeout=5)
     body = {} if action == "archive" else {"change": 1, "reason": "Concurrent delivery"}
     return request("POST", path + "/" + action, body)[0]
+
+
 with ThreadPoolExecutor(max_workers=2) as executor:
     assert sorted(executor.map(race, ["archive", "movements"])) in ([200, 409], [201, 409])
 state = request("GET", path)[1]
@@ -65,7 +62,7 @@ if not state["archived"]:
 for suffix, method, body in (("", "GET", None), ("", "PATCH", {"name": "Missing"}),
                               ("/archive", "POST", {}), ("/restore", "POST", {})):
     assert request(method, "/items/9223372036854775807" + suffix, body)[0] == 404
-print("PASS: partial editing, input validation, immutable SKU/quantity, zero-stock archiving,")
-print("      history preservation, archive filtering, restore, concurrent archive/delivery, 404.")
-print(f"Retained archived verification item: {sku}")
-
+test_support.finish(
+    "verify_item_lifecycle",
+    "PASS: partial editing, input validation, immutable SKU/quantity, zero-stock archiving,",
+    "      history preservation, archive filtering, restore, concurrent archive/delivery, 404.")

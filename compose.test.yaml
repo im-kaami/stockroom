@@ -1,0 +1,117 @@
+# Disposable test stack. Standalone on purpose: it is NEVER merged with compose.yaml, so
+# nothing from the live stack (volume, ports, .env) can be inherited by accident.
+#
+# Run it only through scripts/Test-Application.ps1. The runner generates a project name
+# (inventory-test-<hex>), per-run credentials in the process environment, and an empty
+# --env-file so Compose never reads the repository .env.
+#
+# Safety properties:
+#   - fresh named database volume, no bind mounts of any repository path;
+#   - database and backend are on an internal network (no host ports, no internet);
+#   - only the frontend is published, on loopback with an ephemeral host port;
+#   - every resource carries the label com.cloud-inventory.test-disposable=true,
+#     which the runner requires before it deletes anything.
+name: ${TEST_PROJECT_NAME:?TEST_PROJECT_NAME is set by scripts/Test-Application.ps1}
+
+x-disposable-labels: &disposable
+  com.cloud-inventory.test-disposable: "true"
+
+services:
+  db:
+    image: postgres:17
+    labels: *disposable
+    environment:
+      POSTGRES_DB: inventory
+      POSTGRES_USER: inventory_admin
+      POSTGRES_PASSWORD: ${TEST_POSTGRES_PASSWORD:?set by the runner}
+    volumes:
+      - test_db_data:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      # TCP on 127.0.0.1: the temporary server used during first-time init listens on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U inventory_admin -d inventory"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  backend:
+    image: ${TEST_PROJECT_NAME}-backend
+    build:
+      context: ./backend
+      labels: *disposable
+    labels: *disposable
+    environment:
+      DB_HOST: db
+      DB_NAME: inventory
+      DB_USER: inventory_app
+      DB_PASSWORD: ${TEST_APP_DB_PASSWORD:?set by the runner}
+    networks: [internal]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=8)"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 5s
+
+  frontend:
+    image: ${TEST_PROJECT_NAME}-frontend
+    build:
+      context: ./frontend
+      labels: *disposable
+    labels: *disposable
+    # Loopback only, ephemeral host port; the runner reads it back with `docker compose port`.
+    ports:
+      - "127.0.0.1::80"
+    networks: [internal, edge]
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # One-off verifier container (docker compose run); never started by `up`.
+  verifier:
+    profiles: ["verify"]
+    image: ${TEST_PROJECT_NAME}-verifier
+    build:
+      context: ./backend
+      labels: *disposable
+      dockerfile_inline: |
+        FROM python:3.12-slim
+        WORKDIR /app
+        COPY requirements.txt .
+        RUN pip install --no-cache-dir -r requirements.txt
+        COPY main.py exchange.py test_support.py verify_*.py ./
+        RUN useradd --create-home appuser
+        USER appuser
+    labels: *disposable
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      DB_HOST: db
+      DB_NAME: inventory
+      DB_USER: inventory_app
+      DB_PASSWORD: ${TEST_APP_DB_PASSWORD:?set by the runner}
+      TEST_PROJECT_NAME: ${TEST_PROJECT_NAME}
+      TEST_DB_MARKER: disposable-test:${TEST_PROJECT_NAME}
+      TEST_API_BASE_URL: http://backend:8000
+      TEST_PROXY_BASE_URL: http://frontend
+      TEST_EXPECTED_SCHEMA_VERSION: ${TEST_EXPECTED_SCHEMA_VERSION:-1}
+    networks: [internal]
+
+networks:
+  internal:
+    internal: true
+    labels: *disposable
+  edge:
+    labels: *disposable
+
+volumes:
+  test_db_data:
+    labels: *disposable

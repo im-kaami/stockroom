@@ -13,6 +13,26 @@ $script:DatabaseName = 'inventory'
 $script:DatabaseAdmin = 'inventory_admin'
 $script:BackupDirectory = Join-Path $script:RecoveryRepoRoot 'backups'
 
+function Set-RecoverySource {
+    # Selects which Compose project's `db` container is the source, and optionally where
+    # backup artifacts are written. Defaults are the production names set above.
+    param([string]$ProjectName, [string]$BackupDirectory)
+    if ($ProjectName) {
+        if ($ProjectName -notmatch '^[a-z0-9][a-z0-9_-]{0,62}$') { throw "Invalid Compose project name: $ProjectName" }
+        $script:SourceComposeProject = $ProjectName
+    }
+    if ($BackupDirectory) {
+        if (-not [IO.Path]::IsPathRooted($BackupDirectory)) { $BackupDirectory = Join-Path (Get-Location).Path $BackupDirectory }
+        $script:BackupDirectory = [IO.Path]::GetFullPath($BackupDirectory)
+    }
+}
+
+function Format-TableCounts {
+    # 'items=19 stock_movements=39 ...' for whatever tables the fingerprint actually contains.
+    param([Parameter(Mandatory)]$Fingerprint)
+    return (@($Fingerprint.tables.PSObject.Properties | ForEach-Object { '{0}={1}' -f $_.Name, $_.Value.rows }) -join ' ')
+}
+
 function Invoke-Native {
     <# Runs a native command. Throws on a non-zero exit code unless -AllowFailure.
        stdout and stderr are captured separately, so stderr output never becomes a
@@ -140,7 +160,8 @@ function Compare-SourceIdentity {
 
 function Get-DatabaseFingerprint {
     param([Parameter(Mandatory)][string]$Container)
-    $sql = Get-Content -LiteralPath (Join-Path $script:RecoveryScriptRoot 'sql\database-fingerprint.sql') -Raw
+    # LF only: the script uses psql meta-commands (\if, \gset) that must not see a trailing CR.
+    $sql = (Get-Content -LiteralPath (Join-Path $script:RecoveryScriptRoot 'sql\database-fingerprint.sql') -Raw) -replace "`r`n", "`n"
     $result = Invoke-Docker -InputText $sql -Arguments @(
         'exec', '-i', $Container, 'psql', '-U', $script:DatabaseAdmin, '-d', $script:DatabaseName,
         '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-f', '-')

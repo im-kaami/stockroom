@@ -1,28 +1,20 @@
-"""Live integration check; retains one uniquely named movement-test item per run."""
-import json
+"""Stock movement checks against the disposable stack: validation, rollback and concurrency."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from uuid import uuid4
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 import psycopg
+import test_support
 from main import connect, MovementCreate, record_movement
+
+ctx = test_support.begin("verify_movements", urls=["TEST_API_BASE_URL"])
 
 
 def request(method, path, body=None):
-    data = None if body is None else json.dumps(body).encode()
-    req = Request("http://127.0.0.1:8000" + path, data=data, method=method,
-                  headers={"Content-Type": "application/json"})
-    try:
-        with urlopen(req, timeout=15) as response:
-            return response.status, json.load(response)
-    except HTTPError as error:
-        return error.code, json.load(error)
+    return test_support.http_json(ctx.api, method, path, body)
 
 
-sku = "TEST-MOVE-" + uuid4().hex[:12].upper()
+sku = "TEST-MOVE-" + ctx.run_id
 status, item = request("POST", "/api/items", {
     "sku": sku, "name": "Movement verification item", "initial_quantity": 10,
     "minimum_stock": 5, "unit_cost": "2.50",
@@ -40,6 +32,7 @@ assert request("POST", path, {"change": -11, "reason": "Too much"})[0] == 409
 assert request("POST", path, {"change": 2147483647, "reason": "Overflow"})[0] == 409
 assert len(request("GET", path)[1]) == 3
 
+
 # Force the history INSERT to fail after UPDATE, using a real database transaction.
 class FailingCursor(psycopg.Cursor):
     def execute(self, query, params=None, **kwargs):
@@ -47,10 +40,12 @@ class FailingCursor(psycopg.Cursor):
             params = (params[0], params[1], "")  # Violates the reason CHECK constraint.
         return super().execute(query, params, **kwargs)
 
+
 def failing_connection():
     connection = connect()
     connection.cursor_factory = FailingCursor
     return connection
+
 
 with patch("main.connect", side_effect=failing_connection):
     try:
@@ -66,9 +61,13 @@ assert len(request("GET", path)[1]) == 3
 
 # Two concurrent attempts withdraw 7 from the same balance of 10.
 barrier = Barrier(2)
+
+
 def withdraw(_):
     barrier.wait(timeout=5)
     return request("POST", path, {"change": -7, "reason": "Concurrent withdrawal"})[0]
+
+
 with ThreadPoolExecutor(max_workers=2) as executor:
     assert sorted(executor.map(withdraw, range(2))) == [201, 409]
 status, movements = request("GET", path)
@@ -85,6 +84,7 @@ with connect() as connection:
         assert cursor.fetchone()["quantity"] == 3
         cursor.execute("SELECT has_column_privilege(current_user, 'items', 'sku', 'UPDATE') AS allowed")
         assert cursor.fetchone()["allowed"] is False
-print("PASS: delivery, withdrawal, validation, rejected changes preserve history,")
-print("      transaction rollback, concurrent withdrawal protection, pagination, 404, restricted UPDATE.")
-print(f"Retained verification item: {sku}; final quantity: 3.")
+test_support.finish(
+    "verify_movements",
+    "PASS: delivery, withdrawal, validation, rejected changes preserve history,",
+    "      transaction rollback, concurrent withdrawal protection, pagination, 404, restricted UPDATE.")
