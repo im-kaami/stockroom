@@ -1,4 +1,10 @@
 .env
+.env.*
+!.env.example
 backups/
+
+# Database dumps and in-progress copies must never be committed.
+*.dump
+*.dump.partial
 
 node_modules/
