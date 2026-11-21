@@ -46,6 +46,7 @@ services:
       DB_NAME: inventory
       DB_USER: inventory_app
       DB_PASSWORD: ${TEST_APP_DB_PASSWORD:?set by the runner}
+      DB_SSLMODE: ${DB_SSLMODE:-prefer}
       # The test stack is plain http on an internal network, so the cookie is explicitly non-Secure.
       # Browsers/verifiers address the internal frontend, so the request Origin they send is this
       # fixed loopback value (a configured entry, not a bypass: any other Origin is refused).
