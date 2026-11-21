@@ -99,6 +99,8 @@ EXPECTED_GUARDS = {
     ("POST", "/api/session"): "session", ("GET", "/api/session"): "session", ("DELETE", "/api/session"): "session",
     ("GET", "/api/exchange-rates"): "viewer", ("GET", "/api/items"): "viewer",
     ("GET", "/api/items/{item_id}"): "viewer", ("GET", "/api/items/{item_id}/movements"): "viewer",
+    ("GET", "/api/reports/daily-history"): "viewer", ("GET", "/api/reports/saved/{report_id}"): "viewer",
+    ("GET", "/api/reports/status"): "viewer",
     ("POST", "/api/items"): "operator", ("PATCH", "/api/items/{item_id}"): "operator",
     ("POST", "/api/items/{item_id}/archive"): "operator", ("POST", "/api/items/{item_id}/restore"): "operator",
     ("POST", "/api/items/{item_id}/movements"): "operator",
@@ -151,7 +153,9 @@ section("2 anonymous denial")
 for (method, route), guard in sorted(EXPECTED_GUARDS.items()):
     if guard not in ("viewer", "operator"):
         continue
-    concrete = route.replace("{item_id}", str(item_id)).replace("{run_id}", "0" * 32).replace("{name}", "chart")
+    concrete = route.replace("{item_id}", str(item_id)).replace("{report_id}", "low_stock_value_now").replace("{run_id}", "0" * 32).replace("{name}", "chart")
+    if route == "/api/reports/daily-history":
+        concrete += f"?sku={sku}&start_date=2026-01-01&end_date=2026-01-01"
     body = {} if method in ("POST", "PATCH") else None
     unsafe = method in test_support.UNSAFE_METHODS
     reply = anonymous.request(method, concrete, body, origin=ORIGIN, cookies=None)
@@ -303,7 +307,8 @@ for token in crafted_tokens:
 
 # ---- 5. viewer ------------------------------------------------------------------------------------------------
 section("5 viewer")
-for path in ("/api/items?search=" + sku.lower(), item_path, movements_path):
+for path in ("/api/items?search=" + sku.lower(), item_path, movements_path, f"/api/reports/daily-history?sku={sku}&start_date=2026-01-01&end_date=2026-01-01",
+             "/api/reports/saved/low_stock_value_now", "/api/reports/saved/weekly_movements_prev_utc_week", "/api/reports/saved/control_most_withdrawn_yesterday"):
     check(viewer.call("GET", path)[0] == 200, f"viewer reads {path.split('?')[0]}")
 check(viewer.call("GET", "/api/exchange-rates")[0] in (200, 503), "viewer passes authorization on exchange rates (503 only because the stack is offline)")
 check(viewer.call("GET", "/api/analytics/status")[0] == 200, "viewer passes authorization on the analytics status")

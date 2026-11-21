@@ -180,7 +180,7 @@ function loadPage(pageFetch) {
     constructor(form) { this.form = form; }
     get(name) { return this.form.elements.namedItem(name).value; }
   }
-  const context = vm.createContext({ document, FormData: FormValues, URLSearchParams, setTimeout, clearTimeout, console, fetch: pageFetch });
+  const context = vm.createContext({ document, FormData: FormValues, URLSearchParams, URL, setTimeout, clearTimeout, console, fetch: pageFetch });
   vm.runInContext(script, context);
   const click = element => element.dispatchEvent(new window.Event('click', { bubbles: true }));
   const submit = form => form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
@@ -192,7 +192,9 @@ function loadPage(pageFetch) {
     $('signin-username').value = username; $('signin-password').value = password; submit($('signin-form'));
   };
   const inventoryLoaded = () => $('notice').textContent.startsWith('Showing') || $('notice').textContent === 'No matching items.';
-  return { document, window, $, click, submit, value, key, signIn, inventoryLoaded };
+  // Runs a snippet inside the page's own script context, to reach its top-level helpers.
+  const evaluate = code => vm.runInContext(code, context);
+  return { document, window, $, click, submit, value, key, signIn, inventoryLoaded, evaluate };
 }
 
 // ---- Stubbed service ----------------------------------------------------------------------------------
@@ -206,17 +208,6 @@ const STUB_MOVEMENTS = [
   { id: 2, item_id: 7, change: 2, reason: 'Delivery by a person', created_at: '2026-02-01T10:00:00Z', actor: { id: 1, username: 'stub.operator' } },
   { id: 1, item_id: 7, change: 4, reason: 'Opening stock', created_at: '2026-01-01T10:00:00Z', actor: null }
 ];
-const ANALYTICS_RUN_ID = 'a'.repeat(32);
-const ANALYTICS_STATUS = { enabled: true, available: true, engine: { local_model: 'qwen3:4b', local_only: true }, questions: [
-  { id: 'low_stock', label: 'Low stock', question: 'Which items are low on stock?' },
-  { id: 'out_of_stock', label: 'Out of stock', question: 'Which items are out of stock?' },
-  { id: 'withdrawals_30d', label: 'Biggest withdrawals, last 30 days', question: 'What were the biggest withdrawals in the last 30 days?' }] };
-const ANALYTICS_RUN = { run_id: ANALYTICS_RUN_ID, status: 'completed', question: 'Which items are low on stock?', question_id: 'low_stock', seconds: 24.8,
-  summary: 'Two items are low.\n\n### Key findings\n- <img src=x onerror=alert(1)> is short by 20\n- DEV-CABLE needs a reorder',
-  summary_source: 'local_model', model: { provider: 'local', name: 'qwen3:4b', prompt_tokens: 407, completion_tokens: 131 },
-  tables: [{ name: 'approved', columns: ['item', 'quantity', 'units_short'], rows: [['DEV-NUT - <b>Hex nut</b>', 180, 20], ['DEV-CABLE', 10, 5]], total_rows: 2, truncated: false,
-    sql: 'SELECT item FROM stockroom.item_stock', approved_query: { id: 'low_stock', question: 'Which items are low on stock?', revision: 1, matched_by: 'code' } }],
-  charts: [{ title: 'quantity by item', kind: 'bar', url: '/api/analytics/runs/' + ANALYTICS_RUN_ID + '/plots/low_stock_chart.png' }], warnings: ['1 number(s) in the summary were not found in the results: 5M.'], error: null };
 function stubbedPage() {
   const state = { user: null, csrf: null, override: null, calls: [] };
   const accounts = { [OPERATOR.username]: OPERATOR, [VIEWER.username]: VIEWER };
@@ -238,20 +229,49 @@ function stubbedPage() {
     }
     if (!state.user) return json(401, { detail: 'Sign in required' });
     if (method !== 'GET' && call.headers['X-CSRF-Token'] !== state.csrf) return json(403, { detail: 'Missing or invalid CSRF token' });
-    if (method !== 'GET' && state.user.role !== 'operator' && !url.startsWith('/api/analytics/')) return json(403, { detail: 'This action needs the operator role' });
+    if (method !== 'GET' && state.user.role !== 'operator') return json(403, { detail: 'This action needs the operator role' });
     const overridden = state.override?.(call);
     if (overridden) return overridden;
     if (url.startsWith('/api/items?')) return json(200, [STUB_ITEM]);
     if (url === '/api/items/7') return json(200, STUB_ITEM);
     if (url.startsWith('/api/items/7/movements?')) return json(200, STUB_MOVEMENTS);
+    if (url.startsWith('/api/reports/daily-history?')) {
+      const params = new URL('http://stub' + url).searchParams;
+      return json(200, {
+        item: { id: STUB_ITEM.id, sku: params.get('sku') || STUB_ITEM.sku, name: STUB_ITEM.name, quantity: STUB_ITEM.quantity, minimum_stock: STUB_ITEM.minimum_stock, archived: STUB_ITEM.archived },
+        period: { start_date: params.get('start_date') || '2026-01-01', end_date: params.get('end_date') || '2026-02-01', calendar_days: 32, active_days: 2 },
+        totals: { receipts: 6, issues: 0, net: 6, movement_count: 2 },
+        days: [
+          { day: '2026-01-01', receipts: 4, issues: 0, net: 4, movement_count: 1 },
+          { day: '2026-02-01', receipts: 2, issues: 0, net: 2, movement_count: 1 }
+        ]
+      });
+    }
+    if (url === '/api/reports/status') {
+      return json(200, {
+        status: 'verified',
+        stale_after_hours: 36,
+        target: 'live',
+        exploration_dataset_id: '6f733ec976a9440eb9158a440d096e03',
+        exploration_dataset_name: 'Stockroom exploration (free-form questions, unapproved answers)',
+        checked_at: '2026-04-20T03:30:00Z',
+        last_passed_at: '2026-04-20T03:30:00Z',
+        last_failed_at: null,
+        age_hours: 1.5,
+        stale: false,
+        reason_code: 'all_checks_passed',
+        checks_passed: 4,
+        checks_total: 4,
+        reports: {
+          low_stock_value_now: { outcome: 'passed', checked_at: '2026-04-20T03:30:00Z', last_passed_at: '2026-04-20T03:30:00Z', stale: false, reason_code: 'verified_ok' },
+          weekly_movements_prev_utc_week: { outcome: 'passed', checked_at: '2026-04-20T03:30:00Z', last_passed_at: '2026-04-20T03:30:00Z', stale: false, reason_code: 'verified_ok' },
+          control_most_withdrawn_yesterday: { outcome: 'passed', checked_at: '2026-04-20T03:30:00Z', last_passed_at: '2026-04-20T03:30:00Z', stale: false, reason_code: 'verified_ok' },
+          daily_history_endpoint: { outcome: 'passed', checked_at: '2026-04-20T03:30:00Z', last_passed_at: '2026-04-20T03:30:00Z', stale: false, reason_code: 'verified_ok' }
+        }
+      });
+    }
     if (url === '/api/items/7/movements' && method === 'POST') return json(201, { item: { ...STUB_ITEM, quantity: 5 }, movement: STUB_MOVEMENTS[0] });
     if (url === '/api/items' && method === 'POST') return json(201, { ...STUB_ITEM, id: 8, sku: call.body.sku, name: call.body.name });
-    if (url === '/api/analytics/status') return json(200, ANALYTICS_STATUS);
-    if (url === '/api/analytics/runs' && method === 'POST') { state.analyticsPolls = 0; return json(202, { run_id: ANALYTICS_RUN_ID, status: 'pending' }); }
-    if (url === '/api/analytics/runs/' + ANALYTICS_RUN_ID) {
-      state.analyticsPolls = (state.analyticsPolls || 0) + 1;
-      return json(200, state.analyticsPolls < 2 ? { run_id: ANALYTICS_RUN_ID, status: 'running', tables: [], charts: [], warnings: [] } : state.analyticsRun || ANALYTICS_RUN);
-    }
     if (url === '/api/exchange-rates') return json(503, { detail: 'Exchange rates unavailable.' });
     return json(404, { detail: 'Not found' });
   };
@@ -269,11 +289,28 @@ function stubbedPage() {
   return { ...page, state, signedIn };
 }
 
+const nginxConf = fs.readFileSync(path.join(root, 'nginx.conf'), 'utf8');
+
 test('source never stores tokens in browser storage or builds HTML from data', () => {
   assert.doesNotMatch(script, /localStorage|sessionStorage|indexedDB|document\.cookie/);
   assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function/);
   assert.doesNotMatch(html, /\sstyle=|\son[a-z]+=|value="[^"]*password/i, 'no inline handlers, inline styles or prefilled credentials');
   assert.doesNotMatch(html + script, /default (user|password|credential)|admin\/admin/i);
+});
+
+test('source versions static asset URLs and nginx enforces static revalidation with security headers intact', () => {
+  const { document } = parseHTML(html);
+  const stylesheet = document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '';
+  const appScript = document.querySelector('script[src]')?.getAttribute('src') || '';
+  const styleMatch = stylesheet.match(/^\/styles\.css\?v=([A-Za-z0-9._-]+)$/);
+  const scriptMatch = appScript.match(/^\/app\.js\?v=([A-Za-z0-9._-]+)$/);
+  assert.ok(styleMatch, `stylesheet href must be versioned (/styles.css?v=...), found ${stylesheet}`);
+  assert.ok(scriptMatch, `script src must be versioned (/app.js?v=...), found ${appScript}`);
+  assert.equal(styleMatch[1], scriptMatch[1], 'stylesheet and script share the same deployment asset version');
+  assert.match(nginxConf, /location\s+\/\s*\{[\s\S]*?add_header\s+Cache-Control\s+"no-cache"\s+always;/, 'nginx static location must require cache revalidation');
+  assert.match(nginxConf, /location\s+\/\s*\{[\s\S]*?add_header\s+X-Content-Type-Options\s+nosniff\s+always;/, 'nginx static location preserves X-Content-Type-Options');
+  assert.match(nginxConf, /location\s+\/\s*\{[\s\S]*?add_header\s+Referrer-Policy\s+same-origin\s+always;/, 'nginx static location preserves Referrer-Policy');
+  assert.match(nginxConf, /location\s+\/\s*\{[\s\S]*?add_header\s+Content-Security-Policy\s+"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"\s+always;/, 'nginx static location preserves Content-Security-Policy');
 });
 
 test('stubbed service: session check, sign-in errors, CSRF header and sign-out', async () => {
@@ -308,19 +345,20 @@ test('stubbed service: session check, sign-in errors, CSRF header and sign-out',
   assert.equal($('signin-message').textContent, 'You can try signing in again.');
 
   await p.signedIn(OPERATOR);
+  assert.equal($('account-trigger-label').textContent, 'Olive Operator');
   assert.equal($('session-name').textContent, 'Olive Operator');
   assert.equal($('session-username').textContent, '@stub.operator');
   assert.equal($('session-role').textContent, 'Operator');
   assert.equal($('signin-password').value, '');
   assert.equal($('signin-panel').hidden, true);
   assert.equal($('app-navigation').hidden, false);
-  assert.equal($('tab-add').hidden, false);
+  assert.equal($('header-add-item').hidden, false);
   assert.equal($('readonly-banner').hidden, true);
   const gets = p.state.calls.filter(call => call.method === 'GET');
   assert.ok(gets.every(call => call.credentials === 'same-origin' && !call.headers['X-CSRF-Token']), 'reads send the cookie and no CSRF header');
 
   // A write carries the in-memory CSRF token and a JSON body.
-  p.click($('tab-add'));
+  p.click($('header-add-item'));
   p.value('item-form', 'name', 'Stub new item'); p.value('item-form', 'sku', 'STUB-NEW');
   p.submit($('item-form'));
   await until(() => !$('created-actions').hidden, 'item created');
@@ -329,7 +367,9 @@ test('stubbed service: session check, sign-in errors, CSRF header and sign-out',
   assert.equal(write.headers['Content-Type'], 'application/json');
   assert.equal(write.credentials, 'same-origin');
 
-  p.click($('tab-manage'));
+  p.click($('account-menu-button'));
+  assert.equal($('account-menu-panel').hidden, false);
+  assert.equal($('account-menu-button').getAttribute('aria-expanded'), 'true');
   p.click($('logout'));
   await until(() => !$('signin-panel').hidden, 'sign-out');
   const logout = p.state.calls.find(call => call.method === 'DELETE');
@@ -338,6 +378,8 @@ test('stubbed service: session check, sign-in errors, CSRF header and sign-out',
   assert.equal($('signin-message').textContent, 'You have been signed out.');
   assert.equal($('app-content').hidden, true);
   assert.equal($('session-bar').hidden, true);
+  assert.equal($('account-menu-panel').hidden, true);
+  assert.equal($('account-menu-button').getAttribute('aria-expanded'), 'false');
   assert.equal($('items').children.length, 0, 'inventory rows are cleared on sign-out');
   assert.equal($('signin-username').value, '');
   assert.equal(p.state.user, null);
@@ -354,13 +396,12 @@ test('stubbed service: viewer sees a read-only interface and movement actors', a
   await p.signedIn(VIEWER);
   assert.equal($('session-role').textContent, 'Viewer \u00b7 read-only');
   assert.equal($('readonly-banner').hidden, false);
-  assert.equal($('tab-add').hidden, true);
+  assert.equal($('header-add-item').hidden, true);
   assert.equal($('app-content').querySelector('[data-open="add"]').hidden, true, 'Add item button is hidden');
-  p.click($('tab-add'));
+  p.click($('header-add-item'));
   assert.equal($('panel-add').hidden, true, 'the add panel cannot be opened');
   p.key($('tab-inventory'), 'ArrowRight');
-  assert.equal($('tab-manage').getAttribute('aria-selected'), 'true', 'keyboard navigation skips the hidden Add item tab');
-  assert.equal($('tab-manage-label').textContent, 'View item');
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'true', 'keyboard navigation moves between Inventory and Reports');
   assert.equal($('manage-title').textContent, 'View item');
   p.click($('tab-inventory'));
   await until(() => p.inventoryLoaded() && $('items').children.length === 1, 'viewer inventory');
@@ -419,7 +460,7 @@ test('stubbed service: expired session, forbidden writes and refreshed permissio
   record('1', 'Third attempt');
   await until(() => $('movement-message').textContent.includes('read-only access'), 'read-only message');
   await until(() => $('session-role').textContent.startsWith('Viewer'), 'role refreshed');
-  assert.equal($('tab-add').hidden, true);
+  assert.equal($('header-add-item').hidden, true);
   assert.equal($('section-stock').hidden, true);
   assert.equal($('section-details').hidden, false);
   assert.equal($('global-message').textContent, 'Your account is now read-only.');
@@ -431,61 +472,385 @@ test('stubbed service: expired session, forbidden writes and refreshed permissio
   assert.ok($('signin-message').textContent.includes('Sign in again'));
 });
 
-// ---- Disposable stack ----------------------------------------------------------------------------------
-test('stubbed service: analytics asks a fixed question, shows the model summary, chart and table as text, and clears on sign-out', async () => {
+// ---- Header, account menu, roles -----------------------------------------------------------------------
+test('source has a minimal header: no boxed Analytics or Manage in main nav, no tagline, footer or inline Analytics', () => {
+  assert.doesNotMatch(html, /Inventory (&amp;|&) stock control/, 'the repeated workspace label is gone');
+  assert.doesNotMatch(html, /Inventory management/, 'no tagline under the brand');
+  assert.doesNotMatch(html, /<footer/i, 'no footer');
+  assert.doesNotMatch(html, /panel-analytics|tab-analytics|analytics-questions|analytics-link/, 'Analytics is not in the header or embedded in this page');
+  assert.doesNotMatch(html, /id="tab-manage"|id="tab-add"/, 'Manage and Add item are removed from main tablist');
+  assert.doesNotMatch(script, /\/api\/analytics/, 'this page makes no Analytics API calls');
+  assert.doesNotMatch(html + script, /Shelfmark/i, 'the product name stays Stockroom');
+  assert.match(html, /<strong>Stockroom<\/strong>|Stockroom<\/a>/);
+});
+
+test('stubbed service: header shows Stockroom, Inventory, Reports, role-aware + Add item, and accessible compact account menu', async () => {
+  const p = stubbedPage(), { $, document } = p;
+  await until(() => !$('signin-panel').hidden, 'sign-in screen');
+  assert.equal($('session-bar').hidden, true, 'no account menu or + Add item before sign-in');
+  assert.equal($('app-navigation').hidden, true);
+
+  await p.signedIn(OPERATOR);
+  const tabs = () => [...document.querySelectorAll('[role="tablist"][aria-label="Main navigation"] [role="tab"]')].filter(tab => !tab.hidden).map(tab => tab.textContent.trim());
+  assert.deepEqual(tabs(), ['Inventory', 'Reports & Analytics']);
+  assert.equal(document.getElementById('tab-analytics'), null, 'no inline Analytics tab');
+  assert.equal(document.getElementById('tab-manage'), null, 'no Manage tab in main navigation');
+  assert.equal(document.getElementById('tab-add'), null, 'no Add tab in main navigation');
+  assert.equal(document.getElementById('analytics-link'), null, 'no boxed Analytics link in header');
+  assert.equal(document.querySelector('footer'), null);
+  assert.equal(document.querySelector('.brand').textContent.trim(), 'Stockroom');
+
+  // Role-aware + Add item action in header for operator
+  assert.equal($('header-add-item').hidden, false);
+  assert.equal($('header-add-item').textContent.trim(), 'Add item');
+
+  // Accessible compact account menu holding identity, role and sign out
+  assert.equal($('session-bar').hidden, false);
+  assert.equal($('account-trigger-label').textContent, 'Olive Operator');
+  assert.equal($('account-menu-button').getAttribute('aria-expanded'), 'false');
+  assert.equal($('account-menu-panel').hidden, true);
+  p.click($('account-menu-button'));
+  assert.equal($('account-menu-button').getAttribute('aria-expanded'), 'true');
+  assert.equal($('account-menu-panel').hidden, false);
+  assert.equal($('session-name').textContent, 'Olive Operator');
+  assert.equal($('session-username').textContent, '@stub.operator');
+  assert.equal($('session-role').textContent, 'Operator');
+  assert.equal($('logout').textContent.trim(), 'Sign out');
+  assert.ok($('account-menu-panel').contains($('logout')));
+
+  // Escape closes the account menu
+  p.key(document, 'Escape');
+  assert.equal($('account-menu-button').getAttribute('aria-expanded'), 'false');
+  assert.equal($('account-menu-panel').hidden, true);
+
+  // Clicking outside closes the account menu
+  p.click($('account-menu-button'));
+  assert.equal($('account-menu-panel').hidden, false);
+  p.click($('main-content'));
+  assert.equal($('account-menu-panel').hidden, true);
+  assert.equal($('account-menu-button').getAttribute('aria-expanded'), 'false');
+});
+
+test('stubbed service: a viewer sees Stockroom, Inventory, Reports, no + Add item, and read-only role in account menu', async () => {
+  const p = stubbedPage(), { $, document } = p;
+  await p.signedIn(VIEWER);
+  const tabs = [...document.querySelectorAll('[role="tablist"][aria-label="Main navigation"] [role="tab"]')].filter(tab => !tab.hidden).map(tab => tab.textContent.trim());
+  assert.deepEqual(tabs, ['Inventory', 'Reports & Analytics']);
+  assert.equal($('header-add-item').hidden, true, '+ Add item is hidden for viewers');
+  assert.equal($('account-trigger-label').textContent, 'Victor Viewer');
+  p.click($('account-menu-button'));
+  assert.equal($('account-menu-panel').hidden, false);
+  assert.equal($('session-name').textContent, 'Victor Viewer');
+  assert.equal($('session-role').textContent, 'Viewer \u00b7 read-only');
+  assert.ok($('session-role').classList.contains('viewer'));
+});
+
+test('stubbed service: external links only accept http(s) addresses and always drop the opener', () => {
+  const p = stubbedPage();
+  const run = code => JSON.parse(p.evaluate(`JSON.stringify((() => { const a = document.createElement('a'); const ok = externalLink(a, ${JSON.stringify(code)}); return [ok, a.getAttribute('href'), a.getAttribute('target'), a.getAttribute('rel')]; })())`));
+  assert.deepEqual(run('https://example.test/x'), [true, 'https://example.test/x', '_blank', 'noopener noreferrer']);
+  assert.deepEqual(run('javascript:alert(1)'), [false, null, null, null]);
+  assert.deepEqual(run('not a url'), [false, null, null, null]);
+});
+
+// ---- Exchange-rate equivalents ---------------------------------------------------------------------------
+const FX_SNAPSHOT = { base: 'USD', date: '2026-11-18', source: 'Saved ECB rates', rates: { EUR: '0.9', HUF: '350' }, stale: false };
+const FX_ESTIMATE = { kind: 'indicative', base: 'USD', date: '2026-11-19', source: 'Test provider', rates: { EUR: '0.8', HUF: '400' }, stale: false };
+const fxItem = (id, fields) => ({ ...STUB_ITEM, id, sku: 'FX-' + id, name: 'FX item ' + id, unit_cost: '10.00', cost_currency: 'USD', fx_snapshot: null, ...fields });
+const FX_ITEMS = [
+  fxItem(11, { fx_snapshot: FX_SNAPSHOT, fx_estimate: FX_ESTIMATE }),                           // frozen snapshot wins over an estimate
+  fxItem(12, { fx_estimate: FX_ESTIMATE }),                                                    // estimate only
+  fxItem(13, { fx_estimate: { ...FX_ESTIMATE, stale: true } }),                                // stale estimate
+  fxItem(14, { cost_currency: null, unit_cost: '5.00', fx_estimate: null }),                   // legacy: currency unknown
+  fxItem(15, { fx_estimate: null }),                                                           // USD, no snapshot, no estimate
+  fxItem(16, { fx_estimate: { ...FX_ESTIMATE, base: 'EUR' } }),                                // wrong base: ignored
+  fxItem(17, { fx_estimate: { ...FX_ESTIMATE, rates: { EUR: '0.8' } } }),                      // missing HUF: ignored
+  fxItem(18, { cost_currency: null, unit_cost: '5.00', fx_estimate: FX_ESTIMATE })             // unknown currency is never treated as USD
+];
+const fmt = (value, currency) => {
+  const digits = currency === 'HUF' ? 0 : 2;
+  return new Intl.NumberFormat('en-IE', { style: 'currency', currency, minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
+};
+function fxStub(page) {
+  const byUrl = Object.fromEntries(FX_ITEMS.map(item => [`/api/items/${item.id}`, item]));
+  page.state.override = call => call.url.startsWith('/api/items?') ? json(200, FX_ITEMS) : byUrl[call.url] ? json(200, byUrl[call.url]) : null;
+}
+const costParts = row => { const cost = row.children[4]; return { price: cost.querySelector('span').textContent, equivalent: cost.querySelector('small').textContent, title: cost.querySelector('small').getAttribute('title') }; };
+
+test('stubbed service: the list shows frozen rates first, then a labelled estimate, and never guesses a currency', async () => {
   const p = stubbedPage(), { $ } = p;
-  await p.signedIn(VIEWER); // a read-only account may use analytics
-  p.click($('tab-analytics'));
-  await until(() => $('analytics-questions').children.length === 3, 'question buttons');
-  assert.equal($('panel-analytics').hidden, false);
-  assert.match($('analytics-engine').textContent, /qwen3:4b, running on this computer/);
-  p.click($('analytics-questions').children[0]);
-  await until(() => !$('analytics-result').hidden && $('analytics-summary').children.length > 0, 'result rendered');
-  const start = p.state.calls.find(call => call.method === 'POST' && call.url === '/api/analytics/runs');
-  assert.deepEqual(start.body, { question_id: 'low_stock' }, 'only a fixed question id is sent: no free text, SQL or token');
-  assert.equal(start.headers['X-CSRF-Token'], 'csrf-for-stub.viewer', 'the POST carries the CSRF token');
-  assert.ok(p.state.calls.filter(call => call.url.startsWith('/api/analytics/runs/')).length >= 2, 'the page polled until the run completed');
-  // Everything from the server is shown as text: no element was created from the hostile summary or cell.
-  assert.equal($('analytics-summary').querySelector('img'), null);
-  assert.equal($('analytics-tables').querySelector('b'), null);
-  assert.ok($('analytics-summary').textContent.includes('<img src=x onerror=alert(1)> is short by 20'));
-  assert.equal($('analytics-summary').querySelectorAll('li').length, 2);
-  assert.match($('analytics-source').textContent, /Written by qwen3:4b on this computer/);
-  assert.match($('analytics-caution').textContent, /can contain mistakes/);
-  assert.equal($('analytics-chart-wrap').hidden, false);
-  assert.equal($('analytics-chart').getAttribute('src'), '/api/analytics/runs/' + ANALYTICS_RUN_ID + '/plots/low_stock_chart.png');
-  const cells = [...$('analytics-tables').querySelectorAll('tbody td')].map(td => td.textContent);
-  assert.deepEqual(cells, ['DEV-NUT - <b>Hex nut</b>', '180', '20', 'DEV-CABLE', '10', '5']);
-  assert.equal($('analytics-warnings').hidden, false);
-  assert.match($('analytics-method').textContent, /matched by code/);
-  assert.equal($('analytics-sql').textContent, 'SELECT item FROM stockroom.item_stock');
+  fxStub(p);
+  await p.signedIn(OPERATOR);
+  await until(() => $('items').children.length === FX_ITEMS.length, 'fx rows');
+  const rows = [...$('items').children].map(costParts);
+
+  assert.equal(rows[0].price, fmt(10, 'USD'));
+  assert.equal(rows[0].equivalent, `${fmt(9, 'EUR')} \u00b7 ${fmt(3500, 'HUF')}`, 'the frozen snapshot is used even when an estimate is present');
+  assert.ok(rows[0].title.startsWith('Reference rates: 2026-11-18 \u00b7 Saved ECB rates'), rows[0].title);
+
+  assert.equal(rows[1].equivalent, `\u2248 ${fmt(8, 'EUR')} \u00b7 ${fmt(4000, 'HUF')}`, 'an estimate is marked approximate');
+  assert.match(rows[1].title, /Current estimate; not saved with price/);
+  assert.match(rows[1].title, /2026-11-19 \u00b7 Test provider/);
+  assert.doesNotMatch(rows[1].title, /last available/);
+  assert.match(rows[2].title, /last available/, 'a stale estimate says so');
+
+  assert.equal(rows[3].price, '5.00 \u00b7 currency not set', 'an unknown currency keeps the legacy label');
+  assert.equal(rows[3].equivalent, 'Equivalents unavailable');
+  assert.ok(!rows[3].price.includes('$'), 'an unknown currency is not shown as USD');
+  assert.equal(rows[7].price, '5.00 \u00b7 currency not set');
+  assert.equal(rows[7].equivalent, 'Equivalents unavailable', 'an estimate does not turn an unknown currency into USD');
+
+  for (const index of [4, 5, 6]) {
+    assert.equal(rows[index].price, fmt(10, 'USD'));
+    assert.equal(rows[index].equivalent, 'Equivalents unavailable', `row ${index}`);
+  }
+  assert.ok(rows.every(row => !/HUF[\s\u00a0]?[\d,]+\.\d/.test(row.equivalent)), 'forints never show decimals');
+  assert.equal(p.state.calls.filter(call => call.method !== 'GET' && call.url !== '/api/session').length, 0, 'the page writes nothing to show estimates');
+});
+
+async function openFxItem(p, id) {
+  const index = FX_ITEMS.findIndex(item => item.id === id);
+  p.click($row(p, index).querySelector('button'));
+  await until(() => !p.$('item-workspace').hidden && p.$('selected-sku').textContent === 'FX-' + id, 'fx item ' + id);
+  p.click(p.$('tab-details'));
+}
+const $row = (p, index) => p.$('items').children[index];
+
+test('stubbed service: details label estimates and legacy prices honestly and load rates like the Add tab', async () => {
+  const p = stubbedPage(), { $ } = p;
+  fxStub(p);
+  await p.signedIn(OPERATOR);
+  await until(() => $('items').children.length === FX_ITEMS.length, 'fx rows');
+  const rateCalls = () => p.state.calls.filter(call => call.url === '/api/exchange-rates').length;
+
+  const before = rateCalls();
+  await openFxItem(p, 12);
+  await until(() => rateCalls() > before, 'opening Manage requests exchange rates');
+  await until(() => $('edit-conversion').textContent.includes('Approximate currency equivalents'), 'estimate preview in the edit form');
+  const saved = $('saved-conversion').textContent;
+  assert.ok(saved.startsWith('Saved unit cost: ' + fmt(10, 'USD')), saved);
+  assert.ok(saved.includes(`\u2248 ${fmt(8, 'EUR')} \u00b7 ${fmt(4000, 'HUF')}`), saved);
+  assert.ok(saved.includes('Current estimate; not saved with price \u00b7 2026-11-19 \u00b7 Test provider'), saved);
+  assert.ok($('edit-conversion').textContent.includes('Current estimate; not saved with price'));
+  assert.ok($('edit-conversion').textContent.includes(fmt(4000, 'HUF')));
+
+  await openFxItem(p, 11);
+  await until(() => $('saved-conversion').textContent.includes('Reference rates: 2026-11-18'), 'frozen details');
+  assert.ok($('saved-conversion').textContent.includes(`${fmt(9, 'EUR')} \u00b7 ${fmt(3500, 'HUF')}`));
+  assert.ok(!$('saved-conversion').textContent.includes('\u2248'), 'frozen amounts are not labelled as estimates');
+  assert.ok($('edit-conversion').textContent.includes('Saved currency equivalents'));
+
+  await openFxItem(p, 13);
+  await until(() => $('saved-conversion').textContent.includes('last available'), 'stale estimate details');
+
+  await openFxItem(p, 14);
+  await until(() => $('saved-conversion').textContent.startsWith('Existing cost: 5.00 (currency not set)'), 'legacy details');
+  assert.ok(!$('saved-conversion').textContent.includes('$'));
+
+  // No snapshot and no estimate: say so, without blaming a provider failure at save time.
+  await openFxItem(p, 15);
+  await until(() => $('saved-conversion').textContent.startsWith('Saved unit cost:'), 'no-rate details');
+  const none = $('saved-conversion').textContent;
+  assert.ok(none.includes('Equivalents unavailable'), none);
+  assert.doesNotMatch(none, /provider|failed|when this price was saved/i);
+});
+
+test('stubbed service: a viewer sees estimates in details without requesting exchange rates', async () => {
+  const p = stubbedPage(), { $ } = p;
+  fxStub(p);
+  await p.signedIn(VIEWER);
+  await until(() => $('items').children.length === FX_ITEMS.length, 'fx rows');
+  await openFxItem(p, 12);
+  assert.ok($('saved-conversion').textContent.includes('Current estimate; not saved with price'));
+  assert.equal($('edit-form').hidden, true);
+  assert.equal(p.state.calls.filter(call => call.url === '/api/exchange-rates').length, 0);
+});
+
+test('stubbed service: exchange rates do not survive a sign-out and forints have no decimals in the Add preview', async () => {
+  const p = stubbedPage(), { $, window } = p;
+  let ratesMode = 'ok';
+  p.state.override = call => {
+    if (call.url !== '/api/exchange-rates') return null;
+    if (ratesMode === 'ok') return json(200, { base: 'USD', date: '2026-11-18', rates: { EUR: '0.9', HUF: '350' }, source: 'Test fixture', stale: false });
+    return new Promise(() => {}); // never answers: the page must not fall back to the previous session's rates
+  };
+  const typeCost = amount => { p.value('item-form', 'unit_cost', amount); $('item-form').elements.namedItem('unit_cost').dispatchEvent(new window.Event('input')); };
+
+  await p.signedIn(OPERATOR);
+  p.click($('header-add-item'));
+  await until(() => $('add-conversion').textContent.includes('Reference rates:'), 'rates preview');
+  typeCost('10');
+  assert.ok($('add-conversion').textContent.includes(fmt(9, 'EUR')), $('add-conversion').textContent);
+  assert.ok($('add-conversion').textContent.includes(fmt(3500, 'HUF')), $('add-conversion').textContent);
+  assert.doesNotMatch($('add-conversion').textContent, /3,500\.\d/);
+
   p.click($('logout'));
   await until(() => !$('signin-panel').hidden, 'sign-out');
-  assert.equal($('analytics-result').hidden, true, 'results are cleared on sign-out');
-  assert.equal($('analytics-summary').children.length, 0);
-  assert.equal($('analytics-questions').children.length, 0);
-  assert.equal($('analytics-chart').getAttribute('src'), null);
-});
+  assert.equal($('add-conversion').textContent, '', 'the preview is cleared on sign-out');
 
-test('stubbed service: analytics ignores a chart address that is not the same-origin proxy and reports a failed run', async () => {
-  const p = stubbedPage(), { $ } = p;
+  ratesMode = 'hang';
   await p.signedIn(OPERATOR);
-  p.state.analyticsRun = { ...ANALYTICS_RUN, charts: [{ title: 'x', kind: 'bar', url: 'https://evil.example/x.png' }] };
-  p.click($('tab-analytics'));
-  await until(() => $('analytics-questions').children.length === 3, 'question buttons');
-  p.click($('analytics-questions').children[1]);
-  await until(() => $('analytics-summary').children.length > 0, 'result rendered');
-  assert.equal($('analytics-chart-wrap').hidden, true);
-  assert.equal($('analytics-chart').getAttribute('src'), null);
-  p.state.analyticsRun = { run_id: ANALYTICS_RUN_ID, status: 'failed', question: 'Which items are out of stock?', error: 'The analysis failed.', tables: [], charts: [], warnings: [], model: {} };
-  await until(() => !$('analytics-questions').children[0].disabled, 'buttons enabled again');
-  p.click($('analytics-questions').children[1]);
-  await until(() => $('analytics-summary').textContent === 'The analysis failed.', 'failed run shown');
-  assert.equal($('analytics-chart-wrap').hidden, true);
-  assert.ok($('analytics-message').classList.contains('error'));
+  p.click($('header-add-item'));
+  typeCost('10');
+  assert.ok($('add-conversion').textContent.includes('estimates unavailable'), 'old rates are not reused: ' + $('add-conversion').textContent);
+  assert.ok(!$('add-conversion').textContent.includes('Reference rates'));
 });
 
-test('disposable stack: sign in, three-tab interface, item management, movement actor and sign-out', async () => {
+test('stubbed service: Daily report tab loads UTC date range totals, daily rows, empty state and validation errors for viewers and operators', async () => {
+  const p = stubbedPage(), { $ } = p;
+  let reportMode = 'active';
+  p.state.override = call => {
+    if (!call.url.startsWith('/api/reports/daily-history?')) return null;
+    const params = new URL('http://stub' + call.url).searchParams;
+    if (reportMode === 'error') {
+      return json(422, { detail: 'Date range cannot exceed 366 calendar days' });
+    }
+    if (reportMode === 'empty') {
+      return json(200, {
+        item: { id: STUB_ITEM.id, sku: params.get('sku'), name: STUB_ITEM.name, quantity: STUB_ITEM.quantity, minimum_stock: STUB_ITEM.minimum_stock, archived: true },
+        period: { start_date: params.get('start_date'), end_date: params.get('end_date'), calendar_days: 10, active_days: 0 },
+        totals: { receipts: 0, issues: 0, net: 0, movement_count: 0 },
+        days: []
+      });
+    }
+    return json(200, {
+      item: { id: STUB_ITEM.id, sku: params.get('sku'), name: STUB_ITEM.name, quantity: STUB_ITEM.quantity, minimum_stock: STUB_ITEM.minimum_stock, archived: false },
+      period: { start_date: params.get('start_date'), end_date: params.get('end_date'), calendar_days: 15, active_days: 2 },
+      totals: { receipts: 12, issues: 5, net: 7, movement_count: 3 },
+      days: [
+        { day: '2026-11-01', receipts: 10, issues: 2, net: 8, movement_count: 2 },
+        { day: '2026-11-15', receipts: 2, issues: 3, net: -1, movement_count: 1 }
+      ]
+    });
+  };
+
+  await p.signedIn(VIEWER);
+  p.click($('items').querySelector('button'));
+  await until(() => !$('item-workspace').hidden, 'viewer item opened');
+  assert.equal($('tab-report').hidden, false, 'Daily report tab is visible to viewers');
+
+  p.click($('tab-report'));
+  await until(() => !$('section-report').hidden && $('report-days').children.length === 2, 'initial daily report loaded');
+  assert.equal($('report-results').hidden, false);
+  assert.equal($('report-empty').hidden, true);
+  assert.equal($('report-table-wrap').hidden, false);
+  assert.equal($('report-total-receipts').textContent, '+12');
+  assert.equal($('report-total-issues').textContent, '5');
+  assert.equal($('report-total-net').textContent, '+7');
+  assert.equal($('report-active-days').textContent, '2');
+  assert.ok($('report-period-label').textContent.includes('15 calendar days'));
+  const firstRow = [...$('report-days').children[0].children].map(cell => cell.textContent);
+  const secondRow = [...$('report-days').children[1].children].map(cell => cell.textContent);
+  assert.deepEqual(firstRow, ['2026-11-01', '+10', '2', '+8', '2']);
+  assert.deepEqual(secondRow, ['2026-11-15', '+2', '3', '-1', '1']);
+
+  // Empty period state (including archived items) shows zero totals and a clear empty message.
+  reportMode = 'empty';
+  p.value('report-form', 'start_date', '2026-10-01');
+  p.value('report-form', 'end_date', '2026-10-10');
+  p.submit($('report-form'));
+  await until(() => !$('report-results').hidden && $('report-total-receipts').textContent === '+0', 'empty period loaded');
+  assert.equal($('report-total-issues').textContent, '0');
+  assert.equal($('report-total-net').textContent, '0');
+  assert.equal($('report-active-days').textContent, '0');
+  assert.equal($('report-empty').hidden, false);
+  assert.equal($('report-table-wrap').hidden, true);
+  assert.ok($('report-empty-text').textContent.includes('No movements recorded for this item in the selected UTC date range.'));
+  assert.ok($('report-meta').textContent.includes('(Archived)'));
+
+  // Validation error from the server is surfaced cleanly.
+  reportMode = 'error';
+  p.value('report-form', 'start_date', '2025-01-01');
+  p.value('report-form', 'end_date', '2026-10-10');
+  p.submit($('report-form'));
+  await until(() => $('report-message').classList.contains('error'), 'validation error displayed');
+  assert.equal($('report-message').textContent, 'Date range cannot exceed 366 calendar days');
+  assert.equal(p.state.calls.filter(call => call.method !== 'GET' && call.url !== '/api/session').length, 0, 'daily report is strictly read-only');
+});
+
+test('source: SAVED_REPORTS_CATALOG stays in sync with integrations/insightforge/experience-definition.json', () => {
+  const p = stubbedPage();
+  const catalog = JSON.parse(p.evaluate('JSON.stringify(SAVED_REPORTS_CATALOG)'));
+  const definitionPath = path.join(root, '..', 'integrations', 'insightforge', 'experience-definition.json');
+  const definition = JSON.parse(fs.readFileSync(definitionPath, 'utf8'));
+  const expectedIds = ['low_stock_value_now', 'weekly_movements_prev_utc_week', 'control_most_withdrawn_yesterday'];
+  assert.deepEqual(catalog.map(entry => entry.id), expectedIds);
+  const byId = Object.fromEntries(definition.queries.map(q => [q.id, q]));
+  for (const entry of catalog) {
+    assert.ok(byId[entry.id], `catalog entry ${entry.id} exists in experience-definition.json`);
+    assert.equal(entry.question, byId[entry.id].question, `exact saved question label for ${entry.id} matches experience-definition.json`);
+    assert.equal(entry.summary, byId[entry.id].description, `summary for ${entry.id} matches experience-definition.json`);
+  }
+});
+
+test('stubbed service: fixed reports run on demand in Stockroom and checks refresh independently', async () => {
+  const p = stubbedPage(), { $ } = p;
+  const [low, week, yesterday] = ['low_stock_value_now', 'weekly_movements_prev_utc_week', 'control_most_withdrawn_yesterday'];
+  const common = { utc_date: '2026-04-20', generated_at: '2026-04-20T03:30:00Z' };
+  const answers = {
+    [low]: { rows: [{currency: 'EUR', labelled: true, value: '12.50', item_count: 2}, {currency: 'no currency label', labelled: false, value: '3.00', item_count: 1}] },
+    [week]: { period: {start_date: '2026-04-13', end_date: '2026-04-19'}, totals: {units_received: 12, units_withdrawn: 5, net_change: 7} },
+    [yesterday]: { period: {start_date: '2026-04-19', end_date: '2026-04-19'}, has_withdrawals: false },
+  };
+  let status = 'verified', fail = false;
+  const prefix = '/api/reports/saved/';
+  const button = id => $('report-view-' + id);
+  const result = id => $('report-result-' + id);
+  p.state.override = call => {
+    if (call.url === '/api/reports/status') return json(200, {status, checks_passed: 4, checks_total: 4, last_passed_at: common.generated_at});
+    if (!call.url.startsWith(prefix)) return null;
+    if (fail) return json(503, {detail: 'Report unavailable. Try again.'});
+    const id = call.url.slice(prefix.length);
+    return json(200, {...common, report_id: id, ...answers[id]});
+  };
+
+  await p.signedIn(VIEWER);
+  p.click($('tab-reports'));
+  await until(() => $('reports-status-summary').dataset.status === 'verified', 'checks status shown');
+  assert.equal($('panel-reports').querySelector('h1').textContent.trim(), 'Reports & Analytics');
+  assert.match($('reports-status-summary').textContent, /^Checks passed/);
+  const pageLink = $('reports-open-insightforge');
+  assert.equal(pageLink.getAttribute('href'), 'http://127.0.0.1:3200/');
+  assert.equal(pageLink.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(pageLink.getAttribute('target'), '_blank');
+  assert.deepEqual([...$('reports-catalog').children].map(row => row.dataset.reportId), [low, week, yesterday]);
+  assert.equal($('panel-manage').hidden, true);
+  assert.equal(p.state.calls.filter(call => call.url.startsWith(prefix)).length, 0);
+
+  for (const id of [low, week, yesterday]) {
+    assert.equal(result(id).hidden, true);
+    assert.equal(button(id).textContent, 'View report');
+    p.click(button(id));
+    await until(() => button(id).textContent === 'Refresh report', `${id} rendered inline`);
+    assert.equal(button(id).getAttribute('aria-expanded'), 'true');
+  }
+  assert.match(result(low).textContent, /EUR/);
+  assert.match(result(low).textContent, /12\.50/);
+  assert.match(result(low).textContent, /No currency label/);
+  assert.match(result(week).textContent, /2026-04-13 to 2026-04-19 \(UTC/);
+  assert.match(result(week).textContent, /Net change\+7/);
+  assert.match(result(yesterday).textContent, /No withdrawals were recorded on 2026-04-19 \(UTC\)/);
+
+  for (const [value, label] of [['stale', /^Checks out of date/], ['failed', /^Checks failed/], ['missing', /^Checks missing/]]) {
+    status = value;
+    p.click($('refresh-reports-status'));
+    await until(() => $('reports-status-summary').dataset.status === value, `${value} checks status`);
+    assert.match($('reports-status-summary').textContent, label);
+    assert.match(result(week).textContent, /Net change\+7/, 'refreshing checks leaves the report intact');
+  }
+  fail = true;
+  p.click(button(week));
+  await until(() => /Report unavailable/.test(result(week).textContent), 'retryable report error');
+  assert.equal(button(week).textContent, 'View report');
+  assert.ok(p.state.calls.filter(call => call.url.startsWith(prefix)).every(call => call.method === 'GET'));
+  p.click(button(week));
+  p.click($('logout'));
+  await until(() => !$('signin-panel').hidden, 'viewer signed out');
+  assert.equal(result(low).hidden, true);
+  assert.equal(result(week).hidden, true);
+});
+// ---- Disposable stack ----------------------------------------------------------------------------------
+test('disposable stack: sign in, header navigation, item management, movement actor and sign-out', async () => {
   const { origin, operator: operatorAccount } = disposableTarget();
   const operator = await signedInClient(origin, operatorAccount, 'operator');
 
@@ -535,12 +900,12 @@ test('disposable stack: sign in, three-tab interface, item management, movement 
   assert.equal($('panel-add').hidden, true);
 
   page.key($('tab-inventory'), 'ArrowRight');
-  assert.equal($('panel-add').hidden, false);
-  assert.equal($('tab-add').getAttribute('aria-selected'), 'true');
-  click($('tab-manage'));
-  $('manage-search').value = seedSku.toLowerCase(); submit($('manage-search-form'));
-  await until(() => $('search-results').children.length > 0, 'case-insensitive lookup of the fixture SKU');
-  click($('search-results').querySelector('button'));
+  assert.equal($('panel-reports').hidden, false);
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'true');
+  click($('tab-inventory'));
+  $('inventory-search').value = seedSku.toLowerCase(); submit($('inventory-search-form'));
+  await until(() => [...$('items').children].some(row => row.textContent.includes(seedSku)), 'inventory search finds the fixture');
+  click([...$('items').children].find(row => row.textContent.includes(seedSku)).querySelector('button'));
   await until(() => !$('item-workspace').hidden, 'fixture item selected');
   assert.equal($('selected-sku').textContent, seedSku);
   assert.equal($('selected-quantity').textContent, '3');
@@ -571,11 +936,12 @@ test('disposable stack: sign in, three-tab interface, item management, movement 
   await pause(100);
   ratesFixture = { base: 'USD', date: '2026-01-02', rates: { EUR: '0.9', HUF: '350' }, source: 'Test fixture', stale: false };
   const requestsSoFar = rateResponses.length;
-  click($('tab-inventory')); click($('tab-add'));
+  page.evaluate('showTab("inventory"); showTab("add");');
   await until(() => rateResponses.length > requestsSoFar && ratesInFlight === 0 && rateResponses[rateResponses.length - 1] === 200, 'fixture exchange rates loaded');
   await until(() => $('add-conversion').textContent.includes('Reference rates:'), 'exchange preview ready');
   const euros = new Intl.NumberFormat('en-IE', {style: 'currency', currency: 'EUR', minimumFractionDigits: 2, maximumFractionDigits: 2}).format(4.25 * 0.9);
-  const forints = new Intl.NumberFormat('en-IE', {style: 'currency', currency: 'HUF', minimumFractionDigits: 2, maximumFractionDigits: 2}).format(4.25 * 350);
+  const forints = new Intl.NumberFormat('en-IE', {style: 'currency', currency: 'HUF', minimumFractionDigits: 0, maximumFractionDigits: 0}).format(4.25 * 350);
+  assert.doesNotMatch(forints, /\.\d/, 'forints are shown without decimals');
   assert.ok($('add-conversion').textContent.includes(euros), $('add-conversion').textContent);
   assert.ok($('add-conversion').textContent.includes(forints), $('add-conversion').textContent);
   assert.equal($('item-form').elements.namedItem('sku').value, sku, 'switching tabs keeps the form');
@@ -700,15 +1066,15 @@ test('disposable stack: a viewer account gets a read-only interface and the serv
   await until(() => !$('app-content').hidden && page.inventoryLoaded(), 'viewer signed in');
   assert.ok($('session-role').textContent.startsWith('Viewer'));
   assert.equal($('readonly-banner').hidden, false);
-  assert.equal($('tab-add').hidden, true);
-  click($('tab-add'));
+  assert.equal($('header-add-item').hidden, true);
+  click($('header-add-item'));
   assert.equal($('panel-add').hidden, true);
 
-  click($('tab-manage'));
-  $('manage-search').value = sku.toLowerCase(); submit($('manage-search-form'));
-  await until(() => $('search-results').children.length > 0, 'viewer lookup');
-  assert.equal($('add-missing').hidden, true);
-  click($('search-results').querySelector('button'));
+  click($('tab-reports'));
+  click($('tab-inventory'));
+  $('inventory-search').value = sku.toLowerCase(); submit($('inventory-search-form'));
+  await until(() => [...$('items').children].some(row => row.textContent.includes(sku)), 'inventory search finds the fixture');
+  click([...$('items').children].find(row => row.textContent.includes(sku)).querySelector('button'));
   await until(() => !$('item-workspace').hidden, 'viewer item opened');
   assert.equal($('tab-stock').hidden, true);
   assert.equal($('edit-form').hidden, true);

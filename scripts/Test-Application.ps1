@@ -97,7 +97,7 @@ $DisposableLabel = 'com.cloud-inventory.test-disposable'
 $LiveProject = 'cloud-inventory'
 $LivePorts = @(3100, 8100)
 $ProjectPattern = '\Ainventory-test-[0-9a-f]{10}\z'
-$Verifiers = @('verify_auth.py', 'verify_inventory.py', 'verify_movements.py', 'verify_item_lifecycle.py', 'verify_currency.py')
+$Verifiers = @('verify_auth.py', 'verify_inventory.py', 'verify_movements.py', 'verify_item_lifecycle.py', 'verify_currency.py', 'verify_saved_reports.py')
 $MinimumSchemaVersion = 4          # 1 baseline, 2 authentication + movement actors, 3 analytics views, 4 session password revision
 $AuthOrigin = 'http://127.0.0.1:3190'   # the only browser Origin the test backend allows (compose.test.yaml)
 # Disposable accounts. Key -> environment prefix TEST_<Key>_USERNAME / TEST_<Key>_PASSWORD. ToVerifiers: handed to the verifier containers.
