@@ -36,7 +36,7 @@ function Get-IfHome {
 }
 
 function Get-IfPath {
-    param([ValidateSet('state', 'work', 'data', 'storage', 'logs', 'run', 'secrets', 'settings', 'stockroomEnv', 'state-json')][string]$Name)
+    param([ValidateSet('state', 'work', 'data', 'storage', 'logs', 'run', 'status', 'secrets', 'settings', 'stockroomEnv', 'state-json')][string]$Name)
     switch ($Name) {
         'state' { $script:IfStateDir }
         'work' { Join-Path $script:IfStateDir 'work' }
@@ -44,6 +44,7 @@ function Get-IfPath {
         'storage' { Join-Path $script:IfStateDir 'storage' }
         'logs' { Join-Path $script:IfStateDir 'logs' }
         'run' { Join-Path $script:IfStateDir 'run' }
+        'status' { Join-Path $script:IfStateDir 'status' }
         'secrets' { Join-Path $script:IfStateDir 'secrets.env' }
         'settings' { Join-Path $script:IfStateDir 'settings.env' }
         'stockroomEnv' { Join-Path $script:IfStateDir 'stockroom-analytics.env' }
@@ -62,7 +63,7 @@ function Protect-IfPath {
 }
 
 function Initialize-IfState {
-    foreach ($name in 'state', 'work', 'data', 'storage', 'logs', 'run') {
+    foreach ($name in 'state', 'work', 'data', 'storage', 'logs', 'run', 'status') {
         $path = Get-IfPath $name
         if (-not (Test-Path -LiteralPath $path -PathType Container)) { $null = New-Item -ItemType Directory -Path $path }
     }
@@ -133,6 +134,7 @@ function Get-IfSettings {
         FORWARD_PORT = [string]$script:IfForwardPort
         LOCAL_MODEL = $script:IfDefaultModel
         INSIGHTFORGE_HOME = ''
+        UI_PORT = '3200'
     }
     foreach ($key in $defaults.Keys) { if (-not $table.Contains($key)) { $table[$key] = $defaults[$key] } }
     return $table
@@ -382,4 +384,175 @@ function Invoke-IfScript {
     }
     foreach ($line in ($stdout -split "`r?`n")) { if ($line.Trim()) { Write-Host "    $line" } }
     if ($exitCode -ne 0) { throw "$Name failed: $($stderr.Trim())" }
+}
+
+# ---- InsightForge web interface (existing Next.js app, loopback only) -----------------------------------
+$script:IfUiPort = 3200
+$script:IfUiDistDir = '.next/stockroom-3200'
+$script:IfPersonalEmail = 'hafee@stockroom.example'
+
+function Get-IfNode {
+    $candidates = @((Join-Path $env:LOCALAPPDATA 'Programs\node\node.exe'))
+    $found = Get-Command node.exe -ErrorAction SilentlyContinue
+    if ($found) { $candidates += $found.Source }
+    foreach ($path in $candidates) { if (Test-Path -LiteralPath $path -PathType Leaf) { return $path } }
+    throw 'Node.js was not found (looked in %LOCALAPPDATA%\Programs\node and PATH).'
+}
+
+function Get-IfUiPaths {
+    param([Parameter(Mandatory)]$IfHome)
+    $frontend = Join-Path $IfHome.Root 'frontend'
+    $next = Join-Path $frontend 'node_modules\next\dist\bin\next'
+    if (-not (Test-Path -LiteralPath $next -PathType Leaf)) { throw "The InsightForge web app has no node_modules at $frontend (expected an existing install; nothing is installed here)." }
+    [pscustomobject]@{ Frontend = $frontend; Next = $next; Dist = (Join-Path $frontend $script:IfDistDirNative) }
+}
+$script:IfDistDirNative = $script:IfUiDistDir.Replace('/', '\')
+
+function Get-IfUiSourceStamp {
+    # Content hash of what the production build depends on, plus where /api is proxied to (baked into the build).
+    param([Parameter(Mandatory)]$Paths, [Parameter(Mandatory)][string]$ApiTarget)
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $Paths.Frontend 'src') -Recurse -File)
+    $files += @(Get-ChildItem -LiteralPath (Join-Path $Paths.Frontend 'public') -Recurse -File -ErrorAction SilentlyContinue)
+    foreach ($name in 'package.json', 'package-lock.json', 'next.config.ts', 'tsconfig.json', 'postcss.config.mjs') {
+        $path = Join-Path $Paths.Frontend $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) { $files += Get-Item -LiteralPath $path }
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $lines = foreach ($file in ($files | Sort-Object FullName)) {
+            $relative = $file.FullName.Substring($Paths.Frontend.Length)
+            $bytes = [IO.File]::ReadAllBytes($file.FullName)
+            "$relative|" + ([BitConverter]::ToString($sha.ComputeHash($bytes)))
+        }
+        $text = ($lines -join "`n") + "`nproxy=$ApiTarget`nnode=$(& (Get-IfNode) --version)"
+        return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))).Replace('-', '')
+    }
+    finally { $sha.Dispose() }
+}
+
+function Get-IfUiEnvironment {
+    param([Parameter(Mandatory)][string]$ApiTarget)
+    @{ API_PROXY_TARGET = $ApiTarget; NEXT_DIST_DIR = $script:IfUiDistDir; NEXT_TELEMETRY_DISABLED = '1'; NODE_ENV = 'production' }
+}
+
+function Invoke-IfWithEnvironment {
+    param([Parameter(Mandatory)][hashtable]$Environment, [Parameter(Mandatory)][scriptblock]$Script)
+    $saved = @{}
+    foreach ($key in $Environment.Keys) { $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process'); [Environment]::SetEnvironmentVariable($key, [string]$Environment[$key], 'Process') }
+    try { & $Script }
+    finally { foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') } }
+}
+
+function Get-IfUiTrackedState {
+    param([Parameter(Mandatory)][string]$Frontend)
+    $status = @(& git -C $Frontend status --porcelain=v1 --untracked-files=no -- .)
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect tracked web interface build drift.' }
+    $diff = @(& git -C $Frontend diff --no-ext-diff --binary HEAD -- .)
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect tracked web interface content drift.' }
+    return (($status -join [Environment]::NewLine) + [Environment]::NewLine + ($diff -join [Environment]::NewLine))
+}
+
+function Build-IfUi {
+    # `next build` into its own folder under the (git-ignored) .next directory, so the existing .next
+    # build and a developer's `next dev` are never overwritten. Next.js rewrites frontend\tsconfig.json
+    # and frontend\next-env.d.ts when the folder differs; both are put back byte for byte afterwards.
+    param([Parameter(Mandatory)]$Paths, [Parameter(Mandatory)][string]$ApiTarget)
+    $trackedBefore = Get-IfUiTrackedState $Paths.Frontend
+    $guarded = @('tsconfig.json', 'next-env.d.ts', 'AGENTS.md', 'CLAUDE.md') | ForEach-Object { Join-Path $Paths.Frontend $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    $originals = @{}
+    foreach ($path in $guarded) { $originals[$path] = [IO.File]::ReadAllBytes($path) }
+    $logs = Get-IfPath 'logs'
+    try {
+        Invoke-IfWithEnvironment -Environment (Get-IfUiEnvironment $ApiTarget) -Script {
+            $process = Start-Process -FilePath (Get-IfNode) -ArgumentList @($Paths.Next, 'build') -WorkingDirectory $Paths.Frontend -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput (Join-Path $logs 'ui-build.out.log') -RedirectStandardError (Join-Path $logs 'ui-build.err.log')
+            $null = $process.Handle
+            if (-not $process.WaitForExit(900000)) { try { $null = Invoke-NativeProcess -FilePath 'taskkill.exe' -Arguments @('/PID', [string]$process.Id, '/T', '/F') } catch { }; throw 'The web interface build took longer than 15 minutes and was stopped.' }
+            if ($process.ExitCode -ne 0) { throw "The web interface build failed (exit $($process.ExitCode)); see .insightforge\logs\ui-build.err.log" }
+        }
+    }
+    finally {
+        foreach ($path in $guarded) {
+            $now = [IO.File]::ReadAllBytes($path)
+            $same = ($now.Length -eq $originals[$path].Length) -and (-not (Compare-Object $now $originals[$path] -SyncWindow 0))
+            if (-not $same) { [IO.File]::WriteAllBytes($path, $originals[$path]) }
+        }
+        if ((Get-IfUiTrackedState $Paths.Frontend) -cne $trackedBefore) { throw 'The web interface build changed tracked frontend files; inspect git status and diff before continuing.' }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Paths.Dist 'BUILD_ID') -PathType Leaf)) { throw 'The web interface build produced no BUILD_ID.' }
+}
+
+function Start-IfUi {
+    # Idempotent. Rebuilds when the sources, the proxy target or Node changed; starts a hidden `next start`
+    # on 127.0.0.1 only; remembers pid + start time so only this process is ever stopped.
+    param([Parameter(Mandatory)]$IfHome, [Parameter(Mandatory)]$Settings)
+    $port = [int]$Settings['UI_PORT']
+    $apiTarget = "http://127.0.0.1:$($Settings['API_PORT'])"
+    $paths = Get-IfUiPaths $IfHome
+    $stampFile = Join-Path (Get-IfPath 'run') 'ui-build.json'
+    $stamp = Get-IfUiSourceStamp $paths $apiTarget
+    $current = $false
+    if ((Test-Path -LiteralPath $stampFile -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $paths.Dist 'BUILD_ID') -PathType Leaf)) {
+        try { $current = ((Get-Content -LiteralPath $stampFile -Raw | ConvertFrom-Json).stamp -eq $stamp) } catch { $current = $false }
+    }
+    $url = "http://127.0.0.1:$port/login"
+    $existing = Get-IfProcessRecord 'insightforge-ui'
+    if ($existing -and $current -and (Wait-IfHttp -Url $url -TimeoutSeconds 5)) {
+        Write-IfStep "Web interface already running (pid $($existing.Id)) on 127.0.0.1:$port"
+        return
+    }
+    if ($existing) { $null = Stop-IfTrackedProcess 'insightforge-ui' }
+    if (-not (Test-IfPortFree $port)) { throw "Port 127.0.0.1:$port is in use by another program (not started by this integration); change UI_PORT in .insightforge\settings.env." }
+    if (-not $current) {
+        Write-IfStep 'Building the InsightForge web interface (production build, about 1-2 minutes)'
+        Build-IfUi $paths $apiTarget
+        [IO.File]::WriteAllText($stampFile, (@{ stamp = $stamp; built = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+    }
+    $logs = Get-IfPath 'logs'
+    $process = $null
+    Invoke-IfWithEnvironment -Environment (Get-IfUiEnvironment $apiTarget) -Script {
+        $script:startedUi = Start-Process -FilePath (Get-IfNode) -ArgumentList @($paths.Next, 'start', '-H', '127.0.0.1', '-p', [string]$port) -WorkingDirectory $paths.Frontend -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput (Join-Path $logs 'ui.out.log') -RedirectStandardError (Join-Path $logs 'ui.err.log')
+    }
+    $process = $script:startedUi
+    Save-IfProcessRecord 'insightforge-ui' $process
+    if (-not (Wait-IfHttp -Url $url -TimeoutSeconds 90)) { throw 'The web interface did not answer within 90 seconds; see .insightforge\logs\ui.err.log' }
+    Write-IfStep "Web interface started (pid $($process.Id)) on http://127.0.0.1:$port"
+}
+
+# ---- personal account ------------------------------------------------------------------------------------
+function New-IfPassword {
+    # Random password from an unambiguous 60-character alphabet (no 0/O/1/l/I), at least one of each class.
+    param([int]$Length = 28)
+    $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; $lower = 'abcdefghijkmnopqrstuvwxyz'; $digits = '23456789'
+    $all = $upper + $lower + $digits
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $pick = {
+            param([string]$Alphabet)
+            $limit = 256 - (256 % $Alphabet.Length)
+            $buffer = New-Object byte[] 1
+            do { $rng.GetBytes($buffer) } while ($buffer[0] -ge $limit)
+            $Alphabet[$buffer[0] % $Alphabet.Length]
+        }
+        do {
+            $chars = for ($i = 0; $i -lt $Length; $i++) { & $pick $all }
+            $text = -join $chars
+        } while ($text -cnotmatch '[A-Z]' -or $text -cnotmatch '[a-z]' -or $text -notmatch '[0-9]')
+        return $text
+    }
+    finally { $rng.Dispose() }
+}
+
+function Get-IfSignInPath { Join-Path (Get-IfPath 'state') 'insightforge-signin.txt' }
+
+function Write-IfSignInFile {
+    # Owner-only (inherits the state folder's ACL, checked below), never printed, not part of Git (/.insightforge/).
+    param([Parameter(Mandatory)][string]$Email, [Parameter(Mandatory)][string]$Password, [Parameter(Mandatory)][string]$Url)
+    $path = Get-IfSignInPath
+    $text = "InsightForge local sign-in (owner-only file; do not share)`r`nURL: $Url`r`nEmail: $Email`r`nPassword: $Password`r`n"
+    [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($false)))
+    $acl = Get-Acl -LiteralPath $path
+    $unexpected = @($acl.Access | Where-Object { $_.IdentityReference.Value -notmatch '^(NT AUTHORITY\\SYSTEM|' + [regex]::Escape([Security.Principal.WindowsIdentity]::GetCurrent().Name) + ')$' })
+    if (-not $acl.AreAccessRulesProtected -or $unexpected.Count -gt 0) { Protect-IfPath $path }
 }

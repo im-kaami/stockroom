@@ -4,6 +4,7 @@ Stops the local InsightForge analytics integration.
 
 .DESCRIPTION
 Stops only what this integration started:
+  - the InsightForge web interface (pid AND start time must match the pid file);
   - the InsightForge API process (pid AND start time must match the pid file);
   - Ollama, only when Start-InsightForge.ps1 launched it (an Ollama that was already running
     is left alone, and so is the Ollama tray app);
@@ -23,6 +24,7 @@ Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'InsightForge.Common.ps1')
 
 try {
+    if (Stop-IfTrackedProcess 'insightforge-ui') { Write-IfStep 'InsightForge web interface stopped' } else { Write-IfStep 'InsightForge web interface was not running (per pid file)' }
     if (Stop-IfTrackedProcess 'insightforge-api') { Write-IfStep 'InsightForge API stopped' } else { Write-IfStep 'InsightForge API was not running (per pid file)' }
     if (Stop-IfTrackedProcess 'ollama') { Write-IfStep 'Ollama (started by this integration) stopped' } else { Write-IfStep 'Ollama not started by this integration; left as it is' }
 

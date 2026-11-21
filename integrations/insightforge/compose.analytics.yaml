@@ -10,8 +10,16 @@
 # (the folder of compose.yaml). Without this overlay the analytics routes answer "not configured".
 services:
   backend:
+    environment:
+      REPORT_STATUS_DIR: /run/stockroom-status
     env_file:
       - path: .insightforge/stockroom-analytics.env
         required: true
+    volumes:
+      - type: bind
+        source: ./.insightforge/status
+        target: /run/stockroom-status
+        read_only: true
     extra_hosts:
       - "host.docker.internal:host-gateway"
+

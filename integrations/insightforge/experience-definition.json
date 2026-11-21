@@ -1,0 +1,186 @@
+{
+  "workspace_name": "Stockroom analytics (read-only)",
+  "dataset_name": "Stockroom exploration (free-form questions, unapproved answers)",
+  "notes": {
+    "general": "Scope guidance: withdrawals are not necessarily sales; revenue not recorded; valuation at current purchase cost. Data covers current stock levels and daily stock movements only. Never call withdrawals or issues sales. Sales, revenue, profit, selling price and customer questions cannot be answered: no sale price or movement type recorded. stock_value uses the current unit_cost, not a selling price and not an earlier cost. stock_movement_daily has one row per item per UTC day with movements: receipts count units added, issues count units withdrawn, both positive; net equals receipts minus issues. Join the two tables on stock_movement_daily.item_id = item_stock.id. Archived items stay in item_stock with archived = true; leave them out unless asked. For the last N days filter day >= current_date - INTERVAL N DAY. Group per item by sku or item_id, never by day, unless a daily history was asked for. For a monthly history group by date_trunc('month', day). SQL patterns. Every question needs one SQL step first; never describe results without running SQL. Totals per item: SELECT sku, SUM(issues) AS units_withdrawn FROM stockroom.stock_movement_daily GROUP BY sku; add JOIN stockroom.item_stock i ON i.id = d.item_id only for names. History of one item over a period: SELECT day, receipts, issues, net FROM stockroom.stock_movement_daily WHERE sku = 'SKU' AND day BETWEEN 'FROM' AND 'TO' ORDER BY day. Per month: SELECT date_trunc('month', day) AS month, SUM(net) AS net_change FROM stockroom.stock_movement_daily GROUP BY 1 ORDER BY 1; for one item add WHERE sku = 'SKU'. Rank or sum stock value using stockroom.item_stock alone with no join: SELECT sku, name, stock_value FROM stockroom.item_stock WHERE NOT archived ORDER BY stock_value DESC LIMIT 5. Joining item_stock to stock_movement_daily repeats item rows. Out of stock: status = 'out'. Low stock: status = 'low'. A withdrawal on a day needs issues > 0 and a receipt needs receipts > 0. Count items with COUNT(DISTINCT item_id) after that filter. For a period total per item GROUP BY sku with SUM over the period, never one row per day unless a daily history was asked. Item status, quantity and minimum_stock come only from item_stock. When a question asks for a single item, return one row with LIMIT 1 and break ties deterministically by sku ASC. For withdrawal questions filter positive issues only (issues > 0). Include archived items for historical movement totals unless active items were explicitly requested; query stock_movement_daily directly without filtering NOT archived. stock_movement_daily.day is a UTC calendar day; for yesterday use the previous explicit UTC calendar date CAST(current_timestamp AT TIME ZONE 'UTC' AS DATE) - 1 rather than assuming current_date is UTC. For current stock value questions use item_stock.stock_value. Output only the requested columns with no extra count or detail columns.",
+    "columns": {
+      "stockroom.item_stock.id": {
+        "description": "Item number; stock_movement_daily.item_id points here",
+        "unit": "",
+        "synonyms": []
+      },
+      "stockroom.item_stock.sku": {
+        "description": "Item code (stock keeping unit)",
+        "unit": "",
+        "synonyms": [
+          "item code",
+          "product code",
+          "sku"
+        ]
+      },
+      "stockroom.item_stock.name": {
+        "description": "Item name",
+        "unit": "",
+        "synonyms": [
+          "product",
+          "product name",
+          "item"
+        ]
+      },
+      "stockroom.item_stock.quantity": {
+        "description": "Units in stock now",
+        "unit": "units",
+        "synonyms": [
+          "stock",
+          "on hand",
+          "stock level"
+        ]
+      },
+      "stockroom.item_stock.minimum_stock": {
+        "description": "Reorder level; the item is low when quantity is at or below it",
+        "unit": "units",
+        "synonyms": [
+          "reorder level",
+          "minimum"
+        ]
+      },
+      "stockroom.item_stock.unit_cost": {
+        "description": "Current purchase cost of one unit (not a selling price)",
+        "unit": "currency per unit",
+        "synonyms": [
+          "purchase cost",
+          "cost price"
+        ]
+      },
+      "stockroom.item_stock.cost_currency": {
+        "description": "Currency label of unit_cost; may be empty",
+        "unit": "",
+        "synonyms": []
+      },
+      "stockroom.item_stock.stock_value": {
+        "description": "quantity times unit_cost, valued at the current purchase cost",
+        "unit": "currency",
+        "synonyms": [
+          "inventory value",
+          "value of stock"
+        ]
+      },
+      "stockroom.item_stock.status": {
+        "description": "archived, out (quantity 0), low (quantity at or below minimum_stock) or in",
+        "unit": "",
+        "synonyms": []
+      },
+      "stockroom.item_stock.archived": {
+        "description": "True for items no longer stocked",
+        "unit": "",
+        "synonyms": []
+      },
+      "stockroom.item_stock.created_at": {
+        "description": "When the item was created",
+        "unit": "",
+        "synonyms": []
+      },
+      "stockroom.stock_movement_daily.item_id": {
+        "description": "Item number; matches item_stock.id",
+        "unit": "",
+        "synonyms": []
+      },
+      "stockroom.stock_movement_daily.sku": {
+        "description": "Item code of the item",
+        "unit": "",
+        "synonyms": [
+          "product code",
+          "item code"
+        ]
+      },
+      "stockroom.stock_movement_daily.day": {
+        "description": "UTC calendar day with movements",
+        "unit": "",
+        "synonyms": [
+          "date"
+        ]
+      },
+      "stockroom.stock_movement_daily.receipts": {
+        "description": "Units added to stock that day (positive)",
+        "unit": "units",
+        "synonyms": [
+          "received",
+          "incoming",
+          "stock in"
+        ]
+      },
+      "stockroom.stock_movement_daily.issues": {
+        "description": "Units withdrawn from stock that day (positive); not necessarily sales",
+        "unit": "units",
+        "synonyms": [
+          "withdrawals",
+          "withdrawn",
+          "issued",
+          "outgoing",
+          "stock out"
+        ]
+      },
+      "stockroom.stock_movement_daily.net": {
+        "description": "receipts minus issues for that day",
+        "unit": "units",
+        "synonyms": [
+          "net change"
+        ]
+      },
+      "stockroom.stock_movement_daily.movement_count": {
+        "description": "Number of movements recorded that day",
+        "unit": "movements",
+        "synonyms": []
+      }
+    }
+  },
+  "relationships": [
+    {
+      "id": "movement_item",
+      "from_table": "stockroom.stock_movement_daily",
+      "from_column": "item_id",
+      "to_table": "stockroom.item_stock",
+      "to_column": "id",
+      "kind": "many_to_one"
+    }
+  ],
+  "metrics": [],
+  "queries": [
+    {
+      "id": "most_withdrawn_90d",
+      "question": "Which items were issued the most in the last 90 days?",
+      "description": "Units withdrawn per item over the last 90 UTC days (archived items included), top 20. Withdrawals are not necessarily sales.",
+      "sql": "SELECT i.sku || ' - ' || i.name AS item, CAST(sum(d.issues) AS BIGINT) AS units_withdrawn, count(*) AS days_with_withdrawals FROM stockroom.stock_movement_daily d JOIN stockroom.item_stock i ON i.id = d.item_id WHERE d.issues > 0 AND d.day >= current_date - INTERVAL 90 DAY GROUP BY i.sku, i.name ORDER BY units_withdrawn DESC, item LIMIT 20"
+    },
+    {
+      "id": "stock_value_now",
+      "question": "What is the current stock value?",
+      "description": "Valuation at current purchase cost: sum of quantity times unit_cost over active (not archived) items; not a selling price.",
+      "sql": "SELECT CAST(sum(stock_value) AS DOUBLE) AS stock_value_at_current_cost, string_agg(DISTINCT coalesce(cost_currency, 'no currency label'), ', ') AS currencies, count(*) AS active_items FROM stockroom.item_stock WHERE NOT archived"
+    },
+    {
+      "id": "slow_moving_90d",
+      "question": "Which items are slow moving?",
+      "description": "Slow moving here means: active items with stock on hand and no withdrawal in the last 90 UTC days (or never withdrawn). Oldest last withdrawal first.",
+      "sql": "SELECT i.sku || ' - ' || i.name AS item, i.quantity, CAST(i.stock_value AS DOUBLE) AS stock_value, l.last_withdrawal_day FROM stockroom.item_stock i LEFT JOIN (SELECT item_id, max(day) AS last_withdrawal_day FROM stockroom.stock_movement_daily WHERE issues > 0 GROUP BY item_id) l ON l.item_id = i.id WHERE NOT i.archived AND i.quantity > 0 AND (l.last_withdrawal_day IS NULL OR l.last_withdrawal_day < current_date - INTERVAL 90 DAY) ORDER BY l.last_withdrawal_day NULLS FIRST, item"
+    },
+    {
+      "id": "control_most_withdrawn_yesterday",
+      "question": "Which item had the most withdrawals yesterday?",
+      "description": "Single item with the highest positive units withdrawn on the previous UTC calendar day (archived items included, ties broken by SKU).",
+      "sql": "SELECT sku, CAST(sum(issues) AS BIGINT) AS units_withdrawn FROM stockroom.stock_movement_daily WHERE day = CAST(current_timestamp AT TIME ZONE 'UTC' AS DATE) - 1 AND issues > 0 GROUP BY sku ORDER BY units_withdrawn DESC, sku LIMIT 1"
+    },
+    {
+      "id": "low_stock_value_now",
+      "question": "What is the total stock value of the items that are low on stock?",
+      "description": "Valuation at current purchase cost of active items that are low on stock (status = 'low'), grouped by currency label without summing different or unlabelled currencies.",
+      "sql": "SELECT coalesce(cost_currency, 'no currency label') AS cost_currency, CAST(round(sum(stock_value), 2) AS DOUBLE) AS low_stock_value_at_current_cost, count(*) AS low_stock_items FROM stockroom.item_stock WHERE status = 'low' GROUP BY coalesce(cost_currency, 'no currency label') ORDER BY cost_currency"
+    },
+    {
+      "id": "weekly_movements_prev_utc_week",
+      "question": "How many units were received and withdrawn last week?",
+      "description": "Total units received, withdrawn and net change across all items (archived history included) for the previous complete UTC Monday-Sunday week, with zero totals for an empty week.",
+      "sql": "SELECT CAST(date_trunc('week', CAST(current_timestamp AT TIME ZONE 'UTC' AS DATE)) AS DATE) - 7 AS week_start, CAST(date_trunc('week', CAST(current_timestamp AT TIME ZONE 'UTC' AS DATE)) AS DATE) - 1 AS week_end, CAST(coalesce(sum(receipts), 0) AS BIGINT) AS units_received, CAST(coalesce(sum(issues), 0) AS BIGINT) AS units_withdrawn, CAST(coalesce(sum(net), 0) AS BIGINT) AS net_change FROM stockroom.stock_movement_daily WHERE day >= CAST(date_trunc('week', CAST(current_timestamp AT TIME ZONE 'UTC' AS DATE)) AS DATE) - 7 AND day <= CAST(date_trunc('week', CAST(current_timestamp AT TIME ZONE 'UTC' AS DATE)) AS DATE) - 1"
+    }
+  ]
+}

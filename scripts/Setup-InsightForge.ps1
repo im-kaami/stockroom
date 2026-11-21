@@ -119,7 +119,7 @@ try {
     Write-IfStep "Forwarder address $forwarderIp restricted"
 
     Write-IfStep 'Starting forwarder, Ollama and the InsightForge API'
-    Invoke-IfScript -Name 'Start-InsightForge.ps1' -Arguments @('-AllowMissingModel')
+    Invoke-IfScript -Name 'Start-InsightForge.ps1' -Arguments @('-AllowMissingModel', '-NoUi')
 
     $model = $settings['LOCAL_MODEL']
     $tags = Invoke-RestMethod -Uri "$($script:IfOllamaUrl)/api/tags" -TimeoutSec 20

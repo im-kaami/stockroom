@@ -39,13 +39,20 @@ Dev target only; never the live stack.
 
 .PARAMETER AllowMissingModel
 Do not fail when the local model is not installed yet (used by Setup-InsightForge.ps1, which pulls it next).
+
+.PARAMETER NoUi
+Do not start the InsightForge web interface. By default the existing InsightForge Next.js app is built once
+(production build in its own folder under frontend\.next, rebuilt only when its sources change) and started hidden on
+http://127.0.0.1:3200 (UI_PORT in settings.env), proxying /api to the API above. It uses the existing
+frontend\node_modules, binds loopback only, and is remembered by pid + start time so Stop-InsightForge.ps1 stops exactly it.
 #>
 [CmdletBinding()]
 param(
     [string]$InsightForgeHome,
     [switch]$NoForwarder,
     [switch]$AllowMissingModel,
-    [switch]$DevStack
+    [switch]$DevStack,
+    [switch]$NoUi
 )
 
 $ErrorActionPreference = 'Stop'
@@ -185,6 +192,7 @@ try {
         Write-IfStep "InsightForge API started (pid $($process.Id)) on 127.0.0.1:$port"
     }
     $info = Invoke-RestMethod -Uri $health -TimeoutSec 10
+    if (-not $NoUi) { Start-IfUi $home_ $settings }
     if ($DevStack) { Start-IfDevStack $settings $secrets }
     Write-Host ("OK InsightForge health: status={0} provider={1} local_model={2} local_only={3}" -f $info.status, $info.provider, $info.local_model, $info.local_only)
     exit 0

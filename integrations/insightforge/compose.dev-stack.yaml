@@ -21,9 +21,15 @@ services:
       DB_PASSWORD: ${DEV_APP_DB_PASSWORD:?set by scripts/Start-InsightForge.ps1}
       AUTH_COOKIE_SECURE: "false"
       AUTH_ALLOWED_ORIGINS: http://127.0.0.1:3110,http://localhost:3110
+      REPORT_STATUS_DIR: /run/stockroom-status
     env_file:
       - path: ../../.insightforge/stockroom-analytics.env
         required: true
+    volumes:
+      - type: bind
+        source: ../../.insightforge/status
+        target: /run/stockroom-status
+        read_only: true
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
