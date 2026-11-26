@@ -115,6 +115,7 @@ EXPECTED_GUARDS = {
     ("POST", "/api/admin/accounts/{user_id}/enable"): "account_admin",
     ("POST", "/api/admin/accounts/{user_id}/revoke-sessions"): "account_admin",
     ("POST", "/api/admin/accounts/{user_id}/unlock"): "account_admin",
+    ("POST", "/api/admin/access-sync"): "account_admin",
     ("GET", "/api/exchange-rates"): "viewer", ("GET", "/api/items"): "viewer",
     ("GET", "/api/items/{item_id}"): "viewer", ("GET", "/api/items/{item_id}/movements"): "viewer",
     ("GET", "/api/reports/daily-history"): "viewer", ("GET", "/api/reports/saved/{report_id}"): "viewer",
