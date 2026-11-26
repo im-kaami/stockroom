@@ -2,8 +2,8 @@
 const $ = id => document.getElementById(id);
 const pageSize = 50;
 // Analytics is a separate application (InsightForge). It opens in its own tab and is never embedded here.
-// The root address is the one entry point that is always valid; deeper InsightForge addresses are not assumed.
-const ANALYTICS_URL = 'http://127.0.0.1:3200/';
+// The hosted OIDC start endpoint is the entry point so signed-in Google users need no second click; deeper routes are not assumed.
+const ANALYTICS_URL = 'https://insights.mihbuild.tech/api/auth/oidc/start';
 // The three fixed reports. Titles, questions and summaries must match integrations/insightforge/experience-definition.json;
 // the figures come from GET /api/reports/saved/{id}, never from this list.
 const SAVED_REPORTS_CATALOG = [
@@ -43,8 +43,9 @@ function externalLink(anchor, url) {
 externalLink($('reports-open-insightforge'), ANALYTICS_URL);
 let items = [], selected = null, createdItem = null;
 let offset = 0, historyOffset = 0;
-let listVersion = 0, searchVersion = 0, selectionVersion = 0, historyVersion = 0, reportVersion = 0, reportsStatusVersion = 0;
-let busy = false, listLoading = false, reportLoading = false, reportsStatusLoading = false, searchTimer;
+let listVersion = 0, searchVersion = 0, selectionVersion = 0, historyVersion = 0, reportVersion = 0, reportsStatusVersion = 0, accountsVersion = 0;
+let busy = false, listLoading = false, reportLoading = false, reportsStatusLoading = false, accountsLoading = false, searchTimer;
+let accountsBusy = false, accountSettingsBusy = false, authActionBusy = false;
 let exchangeRates = null;
 // On-demand saved reports: id -> {phase: 'idle' | 'loading' | 'ready' | 'error', data, error, version}. Lives here, not in the
 // DOM, so refreshing the check status or switching tabs never loses a result or an answer still on its way.
@@ -53,6 +54,9 @@ let currentTab = 'inventory', currentSubtab = 'stock';
 // Signed-in state lives only in memory: the session itself is an HttpOnly cookie the page cannot read,
 // and the CSRF token is kept in this variable only (never in storage, the DOM or the URL).
 let session = null, csrfToken = null, sessionEpoch = 0;
+let authConfig = {mail_enabled: false, password_reset_enabled: false};
+// Single-use fragment tokens live only in memory after immediate URL scrubbing via history.replaceState.
+let pendingAction = null;
 let signingIn = false, signingOut = false, refreshingSession = false, signinLockTimer;
 const UNSAFE_NO_CONNECTION = 'Connection interrupted. Check the item and history before submitting again; your change may have saved.';
 
@@ -138,6 +142,7 @@ function message(id, text, error = false) {
 // session end are dropped: the page has already moved to the sign-in screen.
 function report(id, error) { if (!error.silent) message(id, error.message, true); }
 const canWrite = () => session?.role === 'operator';
+const canManageAccounts = () => Boolean(session?.can_manage_accounts);
 function cell(row, text, className = '') {
   const td = document.createElement('td'); td.textContent = text; td.className = className;
   row.append(td); return td;
@@ -158,7 +163,7 @@ function toggleAccountMenu() {
   const open = panel.hidden;
   panel.hidden = !open;
   trigger.setAttribute('aria-expanded', String(open));
-  if (open) $('logout').focus();
+  if (open) $('open-account-settings').focus();
 }
 $('account-menu-button').addEventListener('click', event => {
   event.stopPropagation();
@@ -176,23 +181,55 @@ document.addEventListener('keydown', event => {
   }
 });
 
+const PERSISTED_TABS = new Set(['reports', 'accounts', 'account']);
+const TAB_HASH_RE = /^#(inventory|reports|accounts|account)$/;
+
+function readTabFromHash() {
+  if (typeof location === 'undefined' || !location || typeof location.hash !== 'string') return null;
+  const match = location.hash.match(TAB_HASH_RE);
+  return match ? match[1] : null;
+}
+
+function syncTabHash(tab) {
+  if (typeof location === 'undefined' || !location || typeof history === 'undefined' || !history || typeof history.replaceState !== 'function') return;
+  const currentHash = typeof location.hash === 'string' ? location.hash : '';
+  const nextHash = PERSISTED_TABS.has(tab) ? '#' + tab : '';
+  if (nextHash) {
+    if (currentHash === nextHash) return;
+  } else if (!TAB_HASH_RE.test(currentHash)) {
+    return; // Do not clobber unrelated fragments (e.g. #top)
+  }
+  try {
+    history.replaceState(null, '', (location.pathname || '/') + (location.search || '') + nextHash);
+  } catch { /* ignore restricted history environments */ }
+}
+
 function showTab(name, focus = false) {
-  if (!session || !['inventory', 'add', 'manage', 'reports'].includes(name)) return;
+  if (!session || !['inventory', 'add', 'manage', 'reports', 'account', 'accounts'].includes(name)) return;
   if (name === 'add' && !canWrite()) return;
+  if (name === 'accounts' && !canManageAccounts()) return;
   closeAccountMenu(false);
   currentTab = name;
-  const navTab = name === 'reports' ? 'reports' : 'inventory';
+  syncTabHash(name);
+  const isAccount = name === 'account';
+  const navTab = name === 'reports' ? 'reports' : name === 'accounts' ? 'accounts' : isAccount ? null : 'inventory';
+  const focusTab = navTab || 'inventory';
   document.querySelectorAll('[data-tab]').forEach(button => {
-    const active = button.dataset.tab === navTab;
-    button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1;
+    button.setAttribute('aria-selected', String(button.dataset.tab === navTab));
+    button.tabIndex = button.dataset.tab === focusTab ? 0 : -1;
   });
-  for (const panel of ['inventory', 'add', 'manage', 'reports']) {
+  $('account-menu-button').classList.toggle('is-active', isAccount);
+  if (isAccount) $('open-account-settings').setAttribute('aria-current', 'page');
+  else $('open-account-settings').removeAttribute('aria-current');
+  for (const panel of ['inventory', 'add', 'manage', 'reports', 'account', 'accounts']) {
     $('panel-' + panel).hidden = panel !== name;
   }
   if (focus && $('tab-' + name)) $('tab-' + name).focus();
   if (name === 'inventory') loadItems();
   if (name === 'add' || (name === 'manage' && canWrite())) loadExchangeRates();
   if (name === 'reports') { renderReportsCatalog(); loadReportsStatus(); }
+  if (name === 'account') { renderAccountSettings(); loadAuthConfig(); }
+  if (name === 'accounts') { loadAccounts(); }
 }
 function showSubtab(name, focus = false) {
   if (name === 'stock' && !canWrite()) name = 'details';
@@ -243,6 +280,8 @@ function syncControls() {
   $('refresh').setAttribute('aria-busy', String(listLoading));
   $('refresh-reports-status').disabled = reportsStatusLoading;
   $('refresh-reports-status').setAttribute('aria-busy', String(reportsStatusLoading));
+  $('refresh-accounts').disabled = accountsLoading || accountsBusy;
+  $('refresh-accounts').setAttribute('aria-busy', String(accountsLoading));
   document.querySelectorAll('#items button, #search-results button').forEach(button => {
     button.disabled = busy || (listLoading && button.closest('#items') !== null);
   });
@@ -253,6 +292,17 @@ function syncControls() {
   $('logout').disabled = busy || signingOut;
   $('signin-submit').disabled = signingIn || signinLockTimer !== undefined;
   $('signin-fields').disabled = signingIn;
+  $('forgot-password-fields').disabled = authActionBusy;
+  $('invite-fields').disabled = authActionBusy;
+  $('reset-fields').disabled = authActionBusy;
+  $('verify-email-confirm').disabled = authActionBusy || !pendingAction || pendingAction.kind !== 'verify-email';
+  $('account-email-fields').disabled = accountSettingsBusy || !authConfig.mail_enabled;
+  $('change-password-fields').disabled = accountSettingsBusy;
+  $('admin-invite-fields').disabled = accountsBusy || !authConfig.mail_enabled;
+  const accountsControlsBusy = accountsBusy || accountsLoading;
+  document.querySelectorAll('#admin-accounts-body button, #admin-accounts-body select, #admin-invites-body button').forEach(control => {
+    control.disabled = accountsControlsBusy || (control.dataset.requiresMail === 'true' && !authConfig.mail_enabled);
+  });
 }
 function setBusy(value) { busy = value; syncControls(); }
 
@@ -872,28 +922,61 @@ async function loadExchangeRates() {
 $('item-form').elements.namedItem('unit_cost').addEventListener('input', () => updatePricePreview('item-form', 'add-conversion'));
 $('edit-form').elements.namedItem('unit_cost').addEventListener('input', () => updatePricePreview('edit-form', 'edit-conversion'));
 
-// ---- Sign-in, sign-out and the signed-in session ----
-// Which one of the three top-level views is visible: checking the session, signing in, or the application.
+// ---- Sign-in, sign-out, account lifecycle and the signed-in session ----
 function showView(view) {
   $('auth-loading').hidden = view !== 'loading';
   $('signin-panel').hidden = view !== 'signin';
+  $('invite-panel').hidden = view !== 'invite';
+  $('reset-panel').hidden = view !== 'reset';
+  $('verify-email-panel').hidden = view !== 'verify-email';
   $('app-content').hidden = view !== 'app';
   $('app-navigation').hidden = view !== 'app';
   $('session-bar').hidden = view !== 'app';
+}
+function normalizeSessionUser(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    display_name: user.display_name,
+    role: user.role,
+    can_manage_accounts: Boolean(user.can_manage_accounts),
+    email: typeof user.email === 'string' && user.email ? user.email : null,
+    email_verified: Boolean(user.email_verified)
+  };
+}
+function renderAccountSettings() {
+  if (!session) return;
+  $('account-email-status').textContent = session.email && session.email_verified
+    ? `Verified email: ${session.email}. You can sign in with either your username or this email.`
+    : 'No verified email address linked yet. Verify an email address to enable email sign-in and password reset.';
+  $('account-email-unavailable').hidden = authConfig.mail_enabled;
+  $('account-email-form').hidden = !authConfig.mail_enabled;
+  $('admin-mail-unavailable').hidden = authConfig.mail_enabled;
 }
 function renderSession() {
   const displayName = session.display_name || session.username;
   $('account-trigger-label').textContent = displayName;
   $('session-name').textContent = displayName;
   $('session-username').textContent = '@' + session.username;
+  const emailEl = $('session-email');
+  if (session.email && session.email_verified) {
+    emailEl.textContent = session.email;
+    emailEl.hidden = false;
+  } else {
+    emailEl.textContent = '';
+    emailEl.hidden = true;
+  }
   $('session-role').textContent = canWrite() ? 'Operator' : 'Viewer \u00b7 read-only';
   $('session-role').className = 'role-badge' + (canWrite() ? '' : ' viewer');
+  renderAccountSettings();
 }
-// Presentation follows the role. The server enforces it too; hiding is for clarity, not security.
+// Presentation follows the role and capability flags. The server enforces them too; hiding is for clarity, not security.
 function applyRole() {
   const writable = canWrite();
+  const accountAdmin = canManageAccounts();
   document.querySelectorAll('.write-only').forEach(element => { element.hidden = !writable; });
   document.querySelectorAll('.read-only-only').forEach(element => { element.hidden = writable; });
+  document.querySelectorAll('.account-admin-only').forEach(element => { element.hidden = !accountAdmin; });
   if (!writable) $('add-missing').hidden = true;
   $('manage-title').textContent = writable ? 'Manage item' : 'View item';
   $('manage-subtitle').textContent = writable ? 'Record stock movements, update details, and review history.' : 'Look up an item to see its details and movement history.';
@@ -904,57 +987,154 @@ function applyRole() {
 // Forgets everything that belongs to the previous person or session, so nothing leaks to the next sign-in.
 function resetWorkspace() {
   clearTimeout(searchTimer); clearTimeout($('inventory-search').searchTimer);
-  ++listVersion; ++searchVersion; ++selectionVersion; ++historyVersion; ++reportVersion; ++reportsStatusVersion;
+  ++listVersion; ++searchVersion; ++selectionVersion; ++historyVersion; ++reportVersion; ++reportsStatusVersion; ++accountsVersion;
   items = []; selected = null; createdItem = null; exchangeRates = null;
   offset = 0; historyOffset = 0; busy = false; listLoading = false; reportLoading = false; reportsStatusLoading = false;
+  accountsLoading = false; accountsBusy = false; accountSettingsBusy = false;
   currentTab = 'inventory'; currentSubtab = 'stock';
   closeAccountMenu(false);
-  for (const form of ['item-form', 'movement-form', 'edit-form', 'report-form']) $(form).reset();
+  $('account-menu-button').classList.remove('is-active');
+  $('open-account-settings').removeAttribute('aria-current');
+  for (const form of ['item-form', 'movement-form', 'edit-form', 'report-form', 'account-email-form', 'change-password-form', 'admin-invite-form']) {
+    $(form).reset();
+  }
   $('inventory-search').value = ''; $('manage-search').value = ''; $('item-view').value = 'active';
   $('report-start').value = ''; $('report-end').value = '';
-  for (const body of ['items', 'history', 'report-days', 'search-results', 'add-conversion', 'edit-conversion']) $(body).replaceChildren();
+  for (const body of ['items', 'history', 'report-days', 'search-results', 'add-conversion', 'edit-conversion', 'admin-invites-body', 'admin-accounts-body']) {
+    $(body).replaceChildren();
+  }
   $('items').setAttribute('aria-busy', 'false');
   for (const id of ['item-message', 'manage-message', 'movement-message', 'edit-message', 'history-message', 'report-message', 'reports-status-message', 'global-message', 'saved-conversion',
     'selected-sku', 'selected-name', 'selected-quantity', 'selected-status', 'readonly-name', 'readonly-minimum',
-    'report-period-label', 'report-total-receipts', 'report-total-issues', 'report-total-net', 'report-active-days', 'report-meta', 'account-trigger-label']) $(id).textContent = '';
-  for (const id of ['item-message', 'manage-message', 'movement-message', 'edit-message', 'history-message', 'report-message', 'reports-status-message', 'global-message', 'notice', 'search-message']) $(id).classList.remove('error');
+    'report-period-label', 'report-total-receipts', 'report-total-issues', 'report-total-net', 'report-active-days', 'report-meta', 'account-trigger-label',
+    'session-email', 'account-email-message', 'change-password-message', 'accounts-message', 'admin-invite-message']) $(id).textContent = '';
+  for (const id of ['item-message', 'manage-message', 'movement-message', 'edit-message', 'history-message', 'report-message', 'reports-status-message', 'global-message', 'notice', 'search-message',
+    'account-email-message', 'change-password-message', 'accounts-message', 'admin-invite-message']) $(id).classList.remove('error');
   $('notice').textContent = 'Loading inventory\u2026';
   $('search-message').textContent = 'Search includes active and archived items.';
   $('reports-status-summary').textContent = 'Checking the report check status\u2026';
   delete $('reports-status-summary').dataset.status;
-  for (const id of ['empty', 'item-workspace', 'created-actions', 'prefill-message', 'add-missing', 'archived-notice', 'report-results', 'report-empty', 'report-table-wrap']) $(id).hidden = true;
+  $('admin-invites-count').textContent = '0 pending';
+  $('admin-accounts-count').textContent = '0 accounts';
+  $('admin-invites-empty').hidden = false;
+  for (const id of ['empty', 'item-workspace', 'created-actions', 'prefill-message', 'add-missing', 'archived-notice', 'report-results', 'report-empty', 'report-table-wrap', 'session-email']) $(id).hidden = true;
   $('manage-empty').hidden = false;
   $('previous').disabled = $('next').disabled = $('history-previous').disabled = $('history-next').disabled = true;
   $('page-label').textContent = $('history-page').textContent = 'Page 1';
   resetSavedReports();
   syncControls();
 }
-function enterApp(data) {
+function enterApp(data, initialTab = 'inventory') {
   const user = data?.user;
   if (!user || typeof user.username !== 'string' || typeof user.role !== 'string' || typeof data.csrf_token !== 'string' || !data.csrf_token) {
     throw new ApiError('The service returned an unexpected sign-in response. Please try again.');
   }
   ++sessionEpoch;
   clearTimeout(signinLockTimer); signinLockTimer = undefined;
+  pendingAction = null;
   resetWorkspace();
-  session = {id: user.id, username: user.username, display_name: user.display_name, role: user.role};
+  session = normalizeSessionUser(user);
   csrfToken = data.csrf_token;
   renderSession(); applyRole(); showView('app');
   $('signin-username').value = ''; $('signin-password').value = ''; message('signin-message', '');
-  showTab('inventory');
+  $('forgot-password-form').hidden = true; $('signin-form').hidden = false;
+  const targetTab = (initialTab === 'reports' || initialTab === 'account' || (initialTab === 'accounts' && canManageAccounts()))
+    ? initialTab
+    : 'inventory';
+  showTab(targetTab);
   if (canWrite()) loadExchangeRates();
+  if (targetTab !== 'account') loadAuthConfig();
   syncControls();
   $('main-content').focus();
 }
-function leaveSession(notice = '') {
+const OIDC_ERROR_MESSAGES = {
+  oidc_cancelled: 'Single sign-in was cancelled. Sign in with your password or try again.',
+  oidc_state_invalid: 'Single sign-in could not be verified or has expired. Please try again.',
+  oidc_account_unavailable: 'Your external identity is not linked to an active Stockroom account. Contact an administrator or sign in with your Stockroom password.',
+  oidc_unavailable: 'Single sign-in is temporarily unavailable. Please try again or sign in with your password.',
+  oidc_failed: 'Single sign-in could not be completed. Please try again or sign in with your password.'
+};
+function consumeAuthError() {
+  if (typeof location === 'undefined' || !location || !location.search) return '';
+  const params = new URLSearchParams(location.search);
+  const code = params.get('auth_error');
+  if (!code) return '';
+  params.delete('auth_error');
+  if (typeof history !== 'undefined' && history && typeof history.replaceState === 'function') {
+    const query = params.toString();
+    const cleaned = (location.pathname || '/') + (query ? '?' + query : '') + (location.hash || '');
+    history.replaceState(null, '', cleaned);
+  }
+  return Object.prototype.hasOwnProperty.call(OIDC_ERROR_MESSAGES, code)
+    ? OIDC_ERROR_MESSAGES[code]
+    : OIDC_ERROR_MESSAGES.oidc_failed;
+}
+function consumeFragmentAction() {
+  if (typeof location === 'undefined' || !location || typeof location.hash !== 'string') return null;
+  const match = location.hash.match(/^#(accept-invite|verify-email|reset-password)\?(.+)$/);
+  if (!match) return null;
+  const kind = match[1];
+  const token = (new URLSearchParams(match[2]).get('token') || '').trim();
+  if (typeof history !== 'undefined' && history && typeof history.replaceState === 'function') {
+    const cleaned = (location.pathname || '/') + (location.search || '');
+    history.replaceState(null, '', cleaned);
+  }
+  if (!token) return null;
+  return {kind, token};
+}
+async function loadAuthConfig() {
+  const epoch = sessionEpoch;
+  try {
+    const data = await api('/auth/config', undefined, 'GET', {anonymous: true});
+    if (epoch !== sessionEpoch) return;
+    authConfig = {
+      mail_enabled: Boolean(data?.mail_enabled),
+      password_reset_enabled: Boolean(data?.password_reset_enabled)
+    };
+    $('forgot-password-toggle').hidden = !authConfig.password_reset_enabled;
+    if (!authConfig.password_reset_enabled) {
+      $('forgot-password-form').hidden = true;
+      $('signin-form').hidden = false;
+    }
+    if (session) renderAccountSettings();
+    syncControls();
+  } catch { /* Auth config is optional; keep sign-in usable even if unavailable. */ }
+}
+async function loadOidcConfig() {
+  const section = $('oidc-signin-section'), link = $('oidc-signin');
+  if (!section || !link) return;
+  const epoch = sessionEpoch;
+  section.hidden = true;
+  try {
+    const data = await api('/auth/oidc/config', undefined, 'GET', {anonymous: true});
+    if (epoch !== sessionEpoch || session) return;
+    if (data && data.enabled === true && data.start_url === '/api/auth/oidc/start') {
+      const label = typeof data.provider_name === 'string' && data.provider_name.trim()
+        ? data.provider_name.trim()
+        : 'Single Sign-On';
+      link.setAttribute('href', data.start_url);
+      link.textContent = 'Continue with ' + label;
+      section.hidden = false;
+    }
+  } catch { /* OIDC is optional; keep password sign-in usable even if config is unavailable. */ }
+}
+function leaveSession(notice = '', isError = false) {
   ++sessionEpoch;
   session = null; csrfToken = null; signingOut = false; refreshingSession = false;
+  pendingAction = null; authActionBusy = false;
+  syncTabHash('inventory');
   resetWorkspace();
   showView('signin');
+  $('signin-form').hidden = false;
+  $('forgot-password-form').hidden = true;
+  $('forgot-password-form').reset();
+  message('forgot-message', '');
   $('signin-username').value = ''; $('signin-password').value = '';
-  message('signin-message', notice);
+  message('signin-message', notice, isError);
   syncControls();
   $('signin-username').focus();
+  loadOidcConfig();
+  loadAuthConfig();
 }
 function lockSignin(seconds) {
   clearTimeout(signinLockTimer);
@@ -964,7 +1144,7 @@ function lockSignin(seconds) {
   }, seconds * 1000);
   syncControls();
 }
-// Picks up a role change or a newer sign-in made elsewhere, after the server answered 403.
+// Picks up a role/capability change or a newer sign-in made elsewhere, after the server answered 403.
 async function refreshSession() {
   if (!session || refreshingSession) return;
   refreshingSession = true;
@@ -973,25 +1153,429 @@ async function refreshSession() {
     if (!session) return;
     if (data.user.id !== session.id) { enterApp(data); message('global-message', `You are now signed in as ${data.user.username}.`); return; }
     const roleChanged = data.user.role !== session.role;
-    session = {id: data.user.id, username: data.user.username, display_name: data.user.display_name, role: data.user.role};
+    const adminChanged = Boolean(data.user.can_manage_accounts) !== canManageAccounts();
+    session = normalizeSessionUser(data.user);
     csrfToken = data.csrf_token;
     renderSession();
-    if (!roleChanged) return;
+    if (!roleChanged && !adminChanged) return;
     applyRole();
     if (!canWrite() && currentTab === 'add') showTab('inventory');
+    else if (!canManageAccounts() && currentTab === 'accounts') showTab('inventory');
     else if (currentTab === 'inventory') loadItems();
     if (selected) { updateSelected(); if (!canWrite() && currentSubtab === 'stock') showSubtab('details'); }
-    message('global-message', canWrite() ? 'Your account now has operator access.' : 'Your account is now read-only.');
+    if (roleChanged) {
+      message('global-message', canWrite() ? 'Your account now has operator access.' : 'Your account is now read-only.');
+    }
   } catch { /* The request that caused this refresh already shows its own error. */ }
   finally { refreshingSession = false; }
 }
+
+// ---- Fragment-token flows (accept-invite, reset-password, verify-email) ----
+async function startFragmentAction(action) {
+  pendingAction = action;
+  authActionBusy = false;
+  if (action.kind === 'accept-invite') {
+    showView('invite');
+    $('invite-form').reset();
+    $('invite-form').hidden = true;
+    $('invite-error-actions').hidden = true;
+    message('invite-message', '');
+    message('invite-error-message', '');
+    $('invite-summary').textContent = 'Checking your invitation\u2026';
+    authActionBusy = true; syncControls();
+    try {
+      const info = await api('/auth/invites/inspect', {token: action.token}, 'POST', {anonymous: true});
+      if (!pendingAction || pendingAction.token !== action.token) return;
+      $('invite-summary').textContent = `Welcome, ${info.display_name}. Set a password to activate @${info.username} (${info.role}) with ${info.email}.`;
+      $('invite-form').hidden = false;
+    } catch (error) {
+      pendingAction = null;
+      $('invite-summary').textContent = 'This invitation link cannot be used.';
+      message('invite-error-message', error.message, true);
+      $('invite-error-actions').hidden = false;
+    } finally {
+      authActionBusy = false; syncControls();
+    }
+    return;
+  }
+  if (action.kind === 'reset-password') {
+    showView('reset');
+    $('reset-form').reset();
+    message('reset-message', '');
+    syncControls();
+    return;
+  }
+  if (action.kind === 'verify-email') {
+    showView('verify-email');
+    $('verify-email-summary').textContent = 'Confirm below to link this email address to your Stockroom account.';
+    message('verify-email-message', '');
+    syncControls();
+  }
+}
+
+$('forgot-password-toggle').addEventListener('click', () => {
+  $('signin-form').hidden = true;
+  $('forgot-password-form').hidden = false;
+  $('forgot-password-form').reset();
+  message('forgot-message', '');
+  $('forgot-email').focus();
+});
+$('forgot-cancel').addEventListener('click', () => {
+  $('forgot-password-form').hidden = true;
+  $('signin-form').hidden = false;
+  message('forgot-message', '');
+  $('signin-username').focus();
+});
+$('forgot-password-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (authActionBusy) return;
+  const email = $('forgot-email').value.trim();
+  if (!email) {
+    message('forgot-message', 'Enter your verified email address.', true);
+    $('forgot-email').focus(); return;
+  }
+  authActionBusy = true; syncControls(); message('forgot-message', 'Sending reset link\u2026');
+  try {
+    const res = await api('/auth/password-reset/request', {email}, 'POST', {anonymous: true});
+    $('forgot-password-form').reset();
+    message('forgot-message', res?.detail || 'If an active account with that verified email exists, a password reset link has been sent.');
+  } catch (error) {
+    report('forgot-message', error);
+  } finally { authActionBusy = false; syncControls(); }
+});
+
+$('invite-back').addEventListener('click', () => leaveSession());
+$('invite-error-back').addEventListener('click', () => leaveSession());
+$('invite-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (authActionBusy || !pendingAction || pendingAction.kind !== 'accept-invite') return;
+  const password = $('invite-password').value;
+  const confirm = $('invite-confirm').value;
+  if (!password || password.length < 12) {
+    message('invite-message', 'Password must be 12 to 256 characters long.', true);
+    $('invite-password').focus(); return;
+  }
+  if (password !== confirm) {
+    message('invite-message', 'Passwords do not match.', true);
+    $('invite-confirm').focus(); return;
+  }
+  authActionBusy = true; syncControls(); message('invite-message', 'Creating your account\u2026');
+  try {
+    const data = await api('/auth/invites/accept', {token: pendingAction.token, password}, 'POST', {anonymous: true});
+    $('invite-form').reset();
+    enterApp(data);
+    message('global-message', 'Welcome to Stockroom. Your account is active.');
+  } catch (error) {
+    $('invite-password').value = ''; $('invite-confirm').value = '';
+    if (error.status === 400) pendingAction = null;
+    report('invite-message', error);
+  } finally { authActionBusy = false; syncControls(); }
+});
+
+$('reset-back').addEventListener('click', () => leaveSession());
+$('reset-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (authActionBusy || !pendingAction || pendingAction.kind !== 'reset-password') return;
+  const newPassword = $('reset-password').value;
+  const confirm = $('reset-confirm').value;
+  if (!newPassword || newPassword.length < 12) {
+    message('reset-message', 'Password must be 12 to 256 characters long.', true);
+    $('reset-password').focus(); return;
+  }
+  if (newPassword !== confirm) {
+    message('reset-message', 'Passwords do not match.', true);
+    $('reset-confirm').focus(); return;
+  }
+  authActionBusy = true; syncControls(); message('reset-message', 'Updating password\u2026');
+  try {
+    const res = await api('/auth/password-reset/confirm', {token: pendingAction.token, new_password: newPassword}, 'POST', {anonymous: true});
+    $('reset-form').reset();
+    leaveSession(res?.detail || 'Password has been reset. Please sign in with your new password.');
+  } catch (error) {
+    $('reset-password').value = ''; $('reset-confirm').value = '';
+    if (error.status === 400) pendingAction = null;
+    report('reset-message', error);
+  } finally { authActionBusy = false; syncControls(); }
+});
+
+$('verify-email-confirm').addEventListener('click', async () => {
+  if (authActionBusy || !pendingAction || pendingAction.kind !== 'verify-email') return;
+  authActionBusy = true; syncControls(); message('verify-email-message', 'Verifying email address\u2026');
+  try {
+    const res = await api('/auth/email/verify', {token: pendingAction.token}, 'POST', {anonymous: true});
+    pendingAction = null;
+    message('verify-email-message', res?.email ? `Email address verified (${res.email}).` : 'Email address verified.');
+  } catch (error) {
+    if (error.status === 400) pendingAction = null;
+    report('verify-email-message', error);
+  } finally { authActionBusy = false; syncControls(); }
+});
+$('verify-email-continue').addEventListener('click', () => {
+  pendingAction = null;
+  startSession();
+});
+
+// ---- Signed-in Account Settings (email verification & change password) ----
+$('account-email-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!session || accountSettingsBusy) return;
+  const email = $('account-email-input').value.trim();
+  if (!email) {
+    message('account-email-message', 'Enter an email address.', true);
+    $('account-email-input').focus(); return;
+  }
+  accountSettingsBusy = true; syncControls(); message('account-email-message', 'Sending verification link\u2026');
+  try {
+    const res = await api('/account/email/verification-request', {email}, 'POST');
+    $('account-email-form').reset();
+    message('account-email-message', res?.detail || 'If this email address is eligible, a verification link has been sent.');
+  } catch (error) {
+    report('account-email-message', error);
+  } finally { accountSettingsBusy = false; if (session) syncControls(); }
+});
+
+$('change-password-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!session || accountSettingsBusy) return;
+  const currentPassword = $('current-password').value;
+  const newPassword = $('new-password').value;
+  const confirmPassword = $('confirm-new-password').value;
+  if (!currentPassword || !newPassword) {
+    message('change-password-message', 'Enter your current and new passwords.', true);
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    message('change-password-message', 'New passwords do not match.', true);
+    $('confirm-new-password').focus(); return;
+  }
+  accountSettingsBusy = true; syncControls(); message('change-password-message', 'Updating password\u2026');
+  try {
+    const data = await api('/account/password', {current_password: currentPassword, new_password: newPassword}, 'POST');
+    if (data?.user && data?.csrf_token) {
+      session = normalizeSessionUser(data.user);
+      csrfToken = data.csrf_token;
+      renderSession();
+    }
+    $('change-password-form').reset();
+    message('change-password-message', 'Password updated and other Stockroom sessions signed out.');
+  } catch (error) {
+    $('current-password').value = ''; $('new-password').value = ''; $('confirm-new-password').value = '';
+    report('change-password-message', error);
+  } finally { accountSettingsBusy = false; if (session) syncControls(); }
+});
+
+// ---- Browser Account Administration (can_manage_accounts=true only) ----
+function renderInvites(invites) {
+  const tbody = $('admin-invites-body');
+  tbody.replaceChildren();
+  $('admin-invites-count').textContent = `${invites.length} pending`;
+  $('admin-invites-empty').hidden = invites.length > 0;
+  for (const inv of invites) {
+    const tr = document.createElement('tr');
+    cell(tr, '@' + inv.username);
+    cell(tr, inv.display_name);
+    cell(tr, inv.email);
+    cell(tr, inv.role);
+    cell(tr, inv.invited_by_username ? '@' + inv.invited_by_username : '\u2014');
+    const statusTd = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = 'badge' + (inv.expired ? ' out' : '');
+    badge.textContent = inv.expired ? 'Expired' : 'Pending';
+    statusTd.append(badge);
+    tr.append(statusTd);
+
+    const actionsTd = document.createElement('td');
+    const wrap = document.createElement('div'); wrap.className = 'account-row-actions';
+    const resendBtn = document.createElement('button');
+    resendBtn.type = 'button'; resendBtn.className = 'secondary small';
+    resendBtn.textContent = 'Resend';
+    resendBtn.dataset.requiresMail = 'true';
+    resendBtn.disabled = accountsBusy || accountsLoading || !authConfig.mail_enabled;
+    resendBtn.addEventListener('click', () => runAdminAction(`/admin/invites/${inv.id}/resend`, 'POST', undefined, `Invitation resent to ${inv.email}.`));
+    const revokeBtn = document.createElement('button');
+    revokeBtn.type = 'button'; revokeBtn.className = 'secondary danger small';
+    revokeBtn.textContent = 'Revoke';
+    revokeBtn.disabled = accountsBusy || accountsLoading;
+    revokeBtn.addEventListener('click', () => runAdminAction(`/admin/invites/${inv.id}/revoke`, 'POST', undefined, `Invitation for @${inv.username} revoked.`));
+    wrap.append(resendBtn, revokeBtn);
+    actionsTd.append(wrap);
+    tr.append(actionsTd);
+    tbody.append(tr);
+  }
+}
+
+function renderAccounts(accounts) {
+  const tbody = $('admin-accounts-body');
+  tbody.replaceChildren();
+  $('admin-accounts-count').textContent = `${accounts.length} account${accounts.length === 1 ? '' : 's'}`;
+  for (const acct of accounts) {
+    const tr = document.createElement('tr');
+    const acctTd = document.createElement('td');
+    const nameEl = document.createElement('span'); nameEl.textContent = acct.display_name;
+    const userEl = document.createElement('small'); userEl.textContent = '@' + acct.username + (acct.invited_by_username ? ` \u00b7 invited by @${acct.invited_by_username}` : '');
+    acctTd.append(nameEl, userEl);
+    tr.append(acctTd);
+
+    const emailTd = document.createElement('td');
+    emailTd.textContent = acct.email || '\u2014';
+    if (acct.email) {
+      const verEl = document.createElement('small');
+      verEl.textContent = acct.email_verified ? 'Verified' : 'Unverified';
+      emailTd.append(verEl);
+    }
+    tr.append(emailTd);
+
+    const roleTd = document.createElement('td');
+    if (acct.manageable) {
+      const editor = document.createElement('div'); editor.className = 'account-role-editor';
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', `Role for ${acct.username}`);
+      select.disabled = accountsBusy || accountsLoading;
+      for (const optRole of ['viewer', 'operator']) {
+        const opt = document.createElement('option');
+        opt.setAttribute('value', optRole);
+        opt.textContent = optRole;
+        if (acct.role === optRole) opt.setAttribute('selected', '');
+        select.append(opt);
+      }
+      const saveRoleBtn = document.createElement('button');
+      saveRoleBtn.type = 'button'; saveRoleBtn.className = 'secondary small';
+      saveRoleBtn.textContent = 'Save role';
+      saveRoleBtn.disabled = accountsBusy || accountsLoading;
+      saveRoleBtn.addEventListener('click', () => runAdminAction(`/admin/accounts/${acct.id}/role`, 'PATCH', {role: select.value}, `Updated @${acct.username} to ${select.value}.`));
+      editor.append(select, saveRoleBtn);
+      roleTd.append(editor);
+    } else {
+      const badge = document.createElement('span');
+      badge.className = 'badge' + (acct.can_manage_accounts ? ' admin' : '');
+      badge.textContent = acct.can_manage_accounts ? `${acct.role} \u00b7 Account admin` : acct.role;
+      roleTd.append(badge);
+    }
+    tr.append(roleTd);
+
+    const statusTd = document.createElement('td');
+    const stBadge = document.createElement('span');
+    stBadge.className = 'badge' + (acct.disabled ? ' out' : acct.locked ? ' low' : '');
+    stBadge.textContent = acct.disabled ? 'Disabled' : acct.locked ? 'Locked' : 'Active';
+    const metaEl = document.createElement('small');
+    metaEl.textContent = `${acct.active_sessions} session${acct.active_sessions === 1 ? '' : 's'}` + (acct.oidc_linked_count > 0 ? ` \u00b7 ${acct.oidc_linked_count} SSO` : '');
+    statusTd.append(stBadge, metaEl);
+    tr.append(statusTd);
+
+    const actionsTd = document.createElement('td');
+    if (!acct.manageable) {
+      const note = document.createElement('span');
+      note.className = 'account-meta-note';
+      note.textContent = acct.id === session?.id ? 'Current account' : 'Managed via CLI only';
+      actionsTd.append(note);
+    } else {
+      const wrap = document.createElement('div'); wrap.className = 'account-row-actions';
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button'; toggleBtn.className = 'secondary small' + (acct.disabled ? '' : ' danger');
+      toggleBtn.textContent = acct.disabled ? 'Enable' : 'Disable';
+      toggleBtn.disabled = accountsBusy || accountsLoading;
+      toggleBtn.addEventListener('click', () => runAdminAction(
+        `/admin/accounts/${acct.id}/${acct.disabled ? 'enable' : 'disable'}`,
+        'POST', undefined,
+        acct.disabled ? `Enabled @${acct.username}.` : `Disabled @${acct.username} and revoked sessions.`
+      ));
+      const revokeSessBtn = document.createElement('button');
+      revokeSessBtn.type = 'button'; revokeSessBtn.className = 'secondary small';
+      revokeSessBtn.textContent = 'Revoke sessions';
+      revokeSessBtn.disabled = accountsBusy || accountsLoading;
+      revokeSessBtn.addEventListener('click', () => runAdminAction(
+        `/admin/accounts/${acct.id}/revoke-sessions`, 'POST', undefined,
+        `Revoked Stockroom sessions for @${acct.username}.`
+      ));
+      const unlockBtn = document.createElement('button');
+      unlockBtn.type = 'button'; unlockBtn.className = 'secondary small';
+      unlockBtn.textContent = 'Unlock';
+      unlockBtn.disabled = accountsBusy || accountsLoading;
+      unlockBtn.addEventListener('click', () => runAdminAction(
+        `/admin/accounts/${acct.id}/unlock`, 'POST', undefined,
+        `Cleared login throttle for @${acct.username}.`
+      ));
+      wrap.append(toggleBtn, revokeSessBtn, unlockBtn);
+      actionsTd.append(wrap);
+    }
+    tr.append(actionsTd);
+    tbody.append(tr);
+  }
+}
+
+async function loadAccounts() {
+  if (!session || !canManageAccounts()) return false;
+  const version = ++accountsVersion;
+  accountsLoading = true; syncControls();
+  message('accounts-message', '');
+  try {
+    const data = await api('/admin/accounts');
+    if (version !== accountsVersion || !session) return false;
+    authConfig.mail_enabled = Boolean(data?.mail_enabled);
+    authConfig.password_reset_enabled = Boolean(data?.mail_enabled);
+    renderAccountSettings();
+    renderInvites(Array.isArray(data?.invites) ? data.invites : []);
+    renderAccounts(Array.isArray(data?.accounts) ? data.accounts : []);
+    return true;
+  } catch (error) {
+    if (version !== accountsVersion) return false;
+    report('accounts-message', error);
+    return false;
+  } finally {
+    if (version === accountsVersion) { accountsLoading = false; syncControls(); }
+  }
+}
+
+async function runAdminAction(path, method, body, successText) {
+  if (!session || !canManageAccounts() || accountsBusy) return;
+  accountsBusy = true; syncControls(); message('accounts-message', '');
+  try {
+    await api(path, body, method);
+    const loaded = await loadAccounts();
+    if (loaded) message('accounts-message', successText);
+  } catch (error) {
+    report('accounts-message', error);
+  } finally { accountsBusy = false; if (session) syncControls(); }
+}
+
+$('refresh-accounts').addEventListener('click', () => { if (!accountsLoading && !accountsBusy) loadAccounts(); });
+$('admin-invite-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!session || !canManageAccounts() || accountsBusy) return;
+  const form = event.currentTarget;
+  const username = form.elements.namedItem('username').value.trim();
+  const displayName = form.elements.namedItem('display_name').value.trim();
+  const email = form.elements.namedItem('email').value.trim();
+  const role = form.elements.namedItem('role').value;
+  if (!username || !displayName || !email) {
+    message('admin-invite-message', 'Enter username, display name, and email address.', true);
+    return;
+  }
+  accountsBusy = true; syncControls(); message('admin-invite-message', 'Sending invitation\u2026');
+  try {
+    await api('/admin/invites', {username, display_name: displayName, email, role}, 'POST');
+    form.reset();
+    message('admin-invite-message', `Invitation sent to ${email}.`);
+    await loadAccounts();
+  } catch (error) {
+    report('admin-invite-message', error);
+  } finally { accountsBusy = false; if (session) syncControls(); }
+});
+
 async function startSession() {
+  const fragmentAction = consumeFragmentAction();
+  if (fragmentAction) {
+    await startFragmentAction(fragmentAction);
+    return;
+  }
+  const authError = consumeAuthError();
+  const initialTab = readTabFromHash();
   showView('loading');
   message('auth-status', 'Checking your session\u2026');
   $('auth-retry').hidden = true;
-  try { enterApp(await api('/session', undefined, 'GET', {anonymous: true})); }
+  try { enterApp(await api('/session', undefined, 'GET', {anonymous: true}), initialTab); }
   catch (error) {
-    if (error.status === 401) { leaveSession(); return; }
+    if (error.status === 401) { leaveSession(authError, Boolean(authError)); return; }
     message('auth-status', error.message, true);
     $('auth-retry').hidden = false; $('auth-retry').focus();
   }

@@ -18,6 +18,7 @@ Design, in short:
 import hashlib
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -38,11 +39,28 @@ SECURE_COOKIE_NAME = "__Host-stockroom_session"
 LOCAL_COOKIE_NAME = "stockroom_session"
 CSRF_HEADER = "x-csrf-token"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+ANONYMOUS_API_GET_PATHS = frozenset({
+    "/api/auth/config",
+    "/api/auth/oidc/config",
+    "/api/auth/oidc/start",
+    "/api/auth/oidc/callback",
+})
+ANONYMOUS_API_POST_PATHS = frozenset({
+    "/api/session",
+    "/api/auth/password-reset/request",
+    "/api/auth/password-reset/confirm",
+    "/api/auth/email/verify",
+    "/api/auth/invites/inspect",
+    "/api/auth/invites/accept",
+})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 256
 USERNAME_MAX_LENGTH = 64
+EMAIL_MAX_LENGTH = 254
+USERNAME_RE = re.compile(r"\A[a-z0-9._-]{3,64}\Z")
+EMAIL_RE = re.compile(r"\A[^@\s]+@[^@\s]+\.[^@\s]+\Z")
 
 LOGIN_MAX_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 15 * 60
@@ -87,14 +105,30 @@ def verify_password(stored_hash: str, password: str) -> bool:
     return _with_hash_slot(check)
 
 
-def password_problem(password: str, username: str | None = None) -> str | None:
-    """Policy for NEW passwords (12-256 characters, not the username). Returns a reason or None."""
+def normalize_email(raw: str | None) -> str | None:
+    """Normalize and validate an email address; returns lowercase email or None."""
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not (3 <= len(cleaned) <= EMAIL_MAX_LENGTH):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        return None
+    if not EMAIL_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def password_problem(password: str, username: str | None = None, email: str | None = None) -> str | None:
+    """Policy for NEW passwords (12-256 chars, no control chars, not username/email). Returns reason or None."""
     if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
         return f"Password must be {MIN_PASSWORD_LENGTH} to {MAX_PASSWORD_LENGTH} characters long"
-    if "\x00" in password:
-        return "Password must not contain NUL characters"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in password):
+        return "Password must not contain control characters"
     if username is not None and password.casefold() == username.strip().casefold():
         return "Password must not be the username"
+    if email is not None and password.casefold() == email.strip().casefold():
+        return "Password must not be the email address"
     return None
 
 
@@ -176,7 +210,7 @@ def load_settings() -> AuthSettings:
 
 class Credentials(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    username: str = Field(min_length=1, max_length=200)
+    username: str = Field(min_length=1, max_length=EMAIL_MAX_LENGTH)
     password: str = Field(min_length=1, max_length=MAX_PASSWORD_LENGTH)
 
 
@@ -185,6 +219,9 @@ class SessionUser(BaseModel):
     username: str
     display_name: str
     role: str
+    can_manage_accounts: bool = False
+    email: str | None = None
+    email_verified: bool = False
 
 
 class SessionInfo(BaseModel):
@@ -199,17 +236,31 @@ class AuthUser:
     display_name: str
     role: str
     csrf_token: str
+    can_manage_accounts: bool = False
+    email: str | None = None
+    email_verified: bool = False
 
     def public(self) -> dict:
-        return {"user": {"id": self.id, "username": self.username, "display_name": self.display_name, "role": self.role},
-                "csrf_token": self.csrf_token}
+        return {
+            "user": {
+                "id": self.id,
+                "username": self.username,
+                "display_name": self.display_name,
+                "role": self.role,
+                "can_manage_accounts": self.can_manage_accounts,
+                "email": self.email,
+                "email_verified": self.email_verified,
+            },
+            "csrf_token": self.csrf_token,
+        }
 
 
 class AuthService:
     """Owns the session endpoints and the dependencies that protect every other route."""
 
-    def __init__(self, connect):
+    def __init__(self, connect, revocation_service=None):
         self._connect = connect
+        self._revoker = revocation_service
         self._settings = None
         self._dummy_hash = None
         self._lock = threading.Lock()
@@ -218,6 +269,9 @@ class AuthService:
         self.router.add_api_route("/api/session", self.login, methods=["POST"], response_model=SessionInfo)
         self.router.add_api_route("/api/session", self.current_session, methods=["GET"], response_model=SessionInfo)
         self.router.add_api_route("/api/session", self.logout, methods=["DELETE"], status_code=204, response_class=Response)
+
+    def set_revocation_service(self, revocation_service):
+        self._revoker = revocation_service
 
     # ---- configuration -------------------------------------------------------------------
 
@@ -250,6 +304,12 @@ class AuthService:
         return (f"{settings.cookie_name}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Strict"
                 + ("; Secure" if settings.cookie_secure else ""))
 
+    def session_cookie_header(self, token: str) -> str:
+        return self._cookie(token, self.settings.absolute_seconds)
+
+    def clear_session_cookie_header(self) -> str:
+        return self._clear_cookie()
+
     def _clear_cookie(self) -> str:
         return self._cookie("", 0)
 
@@ -269,7 +329,10 @@ class AuthService:
         path = request.url.path
         if request.method in UNSAFE_METHODS and not self.origin_allowed(request):
             return JSONResponse(status_code=403, content={"detail": "Request origin not allowed"})
-        if path.startswith("/api") and path != "/api/session" and self.session_token(request) is None:
+        if path.startswith("/api") and path != "/api/session" \
+                and not (request.method in ("GET", "HEAD") and path in ANONYMOUS_API_GET_PATHS) \
+                and not (request.method == "POST" and path in ANONYMOUS_API_POST_PATHS) \
+                and self.session_token(request) is None:
             return JSONResponse(status_code=401, content={"detail": "Sign in required"})
         return None
 
@@ -283,7 +346,9 @@ class AuthService:
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """SELECT u.id, u.username, u.display_name, u.role, s.csrf_token,
+                    """SELECT u.id, u.username, u.display_name, u.role, u.can_manage_accounts,
+                              u.email, (u.email_verified_at IS NOT NULL) AS email_verified,
+                              s.csrf_token,
                               (s.last_seen_at < now() - make_interval(secs => %s::double precision)) AS touch
                     FROM public.auth_sessions s JOIN public.app_users u ON u.id = s.user_id
                     WHERE s.token_hash = %s AND s.expires_at > now()
@@ -302,7 +367,16 @@ class AuthService:
                         WHERE token_hash = %s AND last_seen_at < now() - make_interval(secs => %s::double precision)""",
                         (digest, LAST_SEEN_INTERVAL_SECONDS),
                     )
-        return AuthUser(row["id"], row["username"], row["display_name"], row["role"], row["csrf_token"])
+        return AuthUser(
+            row["id"],
+            row["username"],
+            row["display_name"],
+            row["role"],
+            row["csrf_token"],
+            bool(row.get("can_manage_accounts", False)),
+            row.get("email"),
+            bool(row.get("email_verified", False)),
+        )
 
     def authenticate(self, request: Request) -> AuthUser:
         token = self.session_token(request)
@@ -332,15 +406,59 @@ class AuthService:
             raise HTTPException(status_code=403, detail="This action needs the operator role")
         return user
 
+    def require_account_admin(self, request: Request) -> AuthUser:
+        user = self.require_viewer(request)
+        if not user.can_manage_accounts:
+            raise HTTPException(status_code=403, detail="This action needs account management access")
+        return user
+
     # ---- endpoints -----------------------------------------------------------------------
+
+    def issue_session_for_account(self, cursor, account: dict, old_digest: bytes | None) -> tuple[str, AuthUser] | None:
+        """Create a session row bound to the account's current password revision and revoke any presented old session."""
+        settings = self.settings
+        token = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        # The session records the password revision that was read together with the verified
+        # account state. If the account changed in between (reset, disable), no row is inserted;
+        # a reset that commits after this statement leaves a session whose stored revision no
+        # longer matches, which lookup rejects.
+        cursor.execute(
+            """INSERT INTO public.auth_sessions
+                   (token_hash, user_id, csrf_token, user_password_changed_at, created_at, last_seen_at, expires_at)
+            SELECT %s, u.id, %s, u.password_changed_at, now(), now(), now() + make_interval(secs => %s::double precision)
+            FROM public.app_users u
+            WHERE u.id = %s AND u.password_changed_at = %s AND NOT u.disabled
+            RETURNING token_hash""",
+            (token_digest(token), csrf, settings.absolute_seconds, account["id"], account["password_changed_at"]),
+        )
+        if cursor.fetchone() is None:
+            return None
+        if old_digest is not None:
+            cursor.execute("DELETE FROM public.auth_sessions WHERE token_hash = %s", (old_digest,))
+        email = account.get("email")
+        email_verified = bool(account.get("email_verified_at") is not None or account.get("email_verified", False))
+        return token, AuthUser(
+            account["id"],
+            account["username"],
+            account["display_name"],
+            account["role"],
+            csrf,
+            bool(account.get("can_manage_accounts", False)),
+            email,
+            email_verified,
+        )
+
+    def trigger_cleanup(self):
+        self._cleanup_if_due()
 
     def current_session(self, request: Request):
         return JSONResponse(self.require_viewer(request).public())
 
     def login(self, credentials: Credentials, request: Request):
-        settings = self.settings
-        username = credentials.username.strip().lower()
-        key = throttle_key(username)
+        identifier = credentials.username.strip().lower()
+        is_email = "@" in identifier
+        normalized_email = normalize_email(identifier) if is_email else None
         old_token = self.session_token(request)
         old_digest = token_digest(old_token) if old_token else None
         failed = False
@@ -349,87 +467,96 @@ class AuthService:
 
         with self._connect() as connection:
             with connection.cursor() as cursor:
-                # One atomic statement creates the row or locks the existing one and returns its state.
-                # The row lock serializes attempts for one username, so a burst of parallel guesses
-                # cannot slip past the failure limit before the first failure is recorded. A separate
-                # INSERT ... DO NOTHING followed by SELECT ... FOR UPDATE could find no row at all when
-                # the housekeeping DELETE removed it in between; ON CONFLICT DO UPDATE retries
-                # internally and always returns the row it inserted or locked.
-                cursor.execute(
-                    """INSERT INTO public.auth_login_throttle AS t (username_key, failure_count, window_started_at)
-                    VALUES (%s, 0, now())
-                    ON CONFLICT (username_key) DO UPDATE SET failure_count = t.failure_count
-                    RETURNING t.failure_count,
-                              (t.window_started_at <= now() - make_interval(secs => %s::double precision)) AS window_expired,
-                              (t.locked_until IS NOT NULL AND t.locked_until > now()) AS locked,
-                              GREATEST(1, CEIL(EXTRACT(EPOCH FROM (t.locked_until - now()))))::int AS retry_after""",
-                    (key, LOGIN_WINDOW_SECONDS),
-                )
-                state = cursor.fetchone()
-                if state is None:  # cannot happen; refuse rather than guess
-                    raise HTTPException(status_code=503, detail="Sign-in is busy. Try again shortly.")
-                if state["locked"]:
-                    retry_after = state["retry_after"]
+                if is_email:
+                    if normalized_email is not None:
+                        cursor.execute(
+                            """SELECT id, username, display_name, role, password_hash, disabled,
+                                      password_changed_at, can_manage_accounts, email, email_verified_at
+                            FROM public.app_users
+                            WHERE email = %s AND email_verified_at IS NOT NULL""",
+                            (normalized_email,),
+                        )
+                        account = cursor.fetchone()
+                    else:
+                        account = None
                 else:
                     cursor.execute(
-                        """SELECT id, username, display_name, role, password_hash, disabled, password_changed_at
+                        """SELECT id, username, display_name, role, password_hash, disabled,
+                                  password_changed_at, can_manage_accounts, email, email_verified_at
                         FROM public.app_users WHERE username = %s""",
-                        (username,),
+                        (identifier,),
                     )
                     account = cursor.fetchone()
+
+                # Lock all throttle keys associated with this attempt in deterministic sorted order
+                # so username and verified-email sign-in attempts share one 5-attempt budget and
+                # concurrent attempts can never deadlock.
+                keys = {throttle_key(normalized_email if normalized_email is not None else identifier)}
+                if account is not None:
+                    keys.add(throttle_key(account["username"]))
+                    if account.get("email") and account.get("email_verified_at") is not None:
+                        keys.add(throttle_key(account["email"]))
+                ordered_keys = sorted(keys)
+
+                states = []
+                for k in ordered_keys:
+                    cursor.execute(
+                        """INSERT INTO public.auth_login_throttle AS t (username_key, failure_count, window_started_at)
+                        VALUES (%s, 0, now())
+                        ON CONFLICT (username_key) DO UPDATE SET failure_count = t.failure_count
+                        RETURNING t.failure_count,
+                                  (t.window_started_at <= now() - make_interval(secs => %s::double precision)) AS window_expired,
+                                  (t.locked_until IS NOT NULL AND t.locked_until > now()) AS locked,
+                                  GREATEST(1, CEIL(EXTRACT(EPOCH FROM (t.locked_until - now()))))::int AS retry_after""",
+                        (k, LOGIN_WINDOW_SECONDS),
+                    )
+                    row_state = cursor.fetchone()
+                    if row_state is None:  # cannot happen; refuse rather than guess
+                        raise HTTPException(status_code=503, detail="Sign-in is busy. Try again shortly.")
+                    states.append((k, row_state))
+
+                locked_states = [s for _, s in states if s["locked"]]
+                if locked_states:
+                    retry_after = max(s["retry_after"] for s in locked_states)
+                else:
                     # Unknown users cost the same Argon2 work as known ones.
                     stored = account["password_hash"] if account else self._dummy()
                     try:
                         verified = verify_password(stored, credentials.password)
                     except HashBusy:
                         raise HTTPException(status_code=503, detail="Sign-in is busy. Try again shortly.") from None
-                    created = False
                     if account is not None and verified and not account["disabled"]:
-                        token = secrets.token_urlsafe(32)
-                        csrf = secrets.token_urlsafe(32)
-                        # The session records the password revision that was read together with the verified
-                        # hash. If the account changed while the hash was being checked (reset, disable), no row
-                        # is inserted and the attempt counts as a failure; a reset that commits after this
-                        # statement leaves a session whose stored revision no longer matches, which lookup rejects.
-                        cursor.execute(
-                            """INSERT INTO public.auth_sessions
-                                   (token_hash, user_id, csrf_token, user_password_changed_at, created_at, last_seen_at, expires_at)
-                            SELECT %s, u.id, %s, u.password_changed_at, now(), now(), now() + make_interval(secs => %s::double precision)
-                            FROM public.app_users u
-                            WHERE u.id = %s AND u.password_changed_at = %s AND NOT u.disabled
-                            RETURNING token_hash""",
-                            (token_digest(token), csrf, settings.absolute_seconds, account["id"], account["password_changed_at"]),
-                        )
-                        created = cursor.fetchone() is not None
-                    if created:
-                        cursor.execute(
-                            """UPDATE public.auth_login_throttle
-                            SET failure_count = 0, window_started_at = now(), locked_until = NULL
-                            WHERE username_key = %s""",
-                            (key,),
-                        )
-                        if old_digest is not None:
-                            cursor.execute("DELETE FROM public.auth_sessions WHERE token_hash = %s", (old_digest,))
-                        session = (token, AuthUser(account["id"], account["username"], account["display_name"], account["role"], csrf))
+                        session = self.issue_session_for_account(cursor, account, old_digest)
+                    if session is not None:
+                        for k in ordered_keys:
+                            cursor.execute(
+                                """UPDATE public.auth_login_throttle
+                                SET failure_count = 0, window_started_at = now(), locked_until = NULL
+                                WHERE username_key = %s""",
+                                (k,),
+                            )
                     else:
                         failed = True
-                        count = 1 if state["window_expired"] else state["failure_count"] + 1
+                        count = max(1 if s["window_expired"] else s["failure_count"] + 1 for _, s in states)
                         if count >= LOGIN_MAX_FAILURES:
-                            cursor.execute(
-                                """UPDATE public.auth_login_throttle
-                                SET failure_count = 0, window_started_at = now(),
-                                    locked_until = now() + make_interval(secs => %s::double precision)
-                                WHERE username_key = %s""",
-                                (LOGIN_LOCK_SECONDS, key),
-                            )
+                            for k in ordered_keys:
+                                cursor.execute(
+                                    """UPDATE public.auth_login_throttle
+                                    SET failure_count = 0, window_started_at = now(),
+                                        locked_until = now() + make_interval(secs => %s::double precision)
+                                    WHERE username_key = %s""",
+                                    (LOGIN_LOCK_SECONDS, k),
+                                )
                         else:
-                            cursor.execute(
-                                """UPDATE public.auth_login_throttle
-                                SET failure_count = %s, locked_until = NULL,
-                                    window_started_at = CASE WHEN %s THEN now() ELSE window_started_at END
-                                WHERE username_key = %s""",
-                                (count, state["window_expired"], key),
-                            )
+                            for k, s in states:
+                                reset_window = bool(s["window_expired"] or s["failure_count"] == 0)
+                                cursor.execute(
+                                    """UPDATE public.auth_login_throttle
+                                    SET failure_count = %s, locked_until = NULL,
+                                        window_started_at = CASE WHEN %s THEN now() ELSE window_started_at END
+                                    WHERE username_key = %s""",
+                                    (count, reset_window, k),
+                                )
         # The transaction has committed here, so a recorded failure survives the error response.
 
         if retry_after is not None:
@@ -441,11 +568,13 @@ class AuthService:
         self._cleanup_if_due()
         token, user = session
         response = JSONResponse(user.public())
-        response.headers.append("Set-Cookie", self._cookie(token, settings.absolute_seconds))
+        response.headers.append("Set-Cookie", self.session_cookie_header(token))
         return response
 
     def logout(self, request: Request):
         token = self.session_token(request)
+        identities: list[tuple[str, str]] = []
+        revoker = self._revoker
         if token and len(token) <= 128:
             user = self._find_session(token)
             if user is not None:
@@ -453,12 +582,18 @@ class AuthService:
             with self._connect() as connection:
                 with connection.cursor() as cursor:
                     cursor.execute("DELETE FROM public.auth_sessions WHERE token_hash = %s", (token_digest(token),))
+                    if user is not None and revoker is not None and revoker.enabled and cursor.rowcount > 0:
+                        from session_revocation import fetch_user_oidc_identities
+
+                        identities = fetch_user_oidc_identities(cursor, user.id)
+        if identities and revoker is not None:
+            revoker.revoke_identities(event="logout", identities=identities)
         return Response(status_code=204, headers={"Set-Cookie": self._clear_cookie()})
 
     # ---- housekeeping --------------------------------------------------------------------
 
     def _cleanup_if_due(self):
-        """Best effort, at most every few minutes per process: drop dead sessions and stale throttle rows."""
+        """Best effort, at most every few minutes per process: drop expired sessions, throttle rows, OIDC states, tokens, and old invites."""
         now = time.monotonic()
         with self._lock:
             if now < self._next_cleanup:
@@ -479,5 +614,21 @@ class AuthService:
                           AND (locked_until IS NULL OR locked_until <= now())""",
                         (LOGIN_WINDOW_SECONDS,),
                     )
+                    for stmt in (
+                        "DELETE FROM public.auth_oidc_states WHERE expires_at <= now()",
+                        "DELETE FROM public.auth_action_tokens WHERE expires_at <= now()",
+                        """DELETE FROM public.auth_action_throttle
+                           WHERE window_started_at <= now() - interval '1 day'
+                             AND (locked_until IS NULL OR locked_until <= now())""",
+                        """DELETE FROM public.auth_account_invites
+                           WHERE (accepted_at IS NOT NULL AND accepted_at <= now() - interval '7 days')
+                              OR (revoked_at IS NOT NULL AND revoked_at <= now() - interval '7 days')
+                              OR (accepted_at IS NULL AND revoked_at IS NULL AND expires_at <= now() - interval '7 days')""",
+                    ):
+                        try:
+                            with connection.transaction():
+                                cursor.execute(stmt)
+                        except psycopg.errors.UndefinedTable:
+                            pass
         except psycopg.Error as error:
             logger.warning("Authentication housekeeping failed (%s)", type(error).__name__)

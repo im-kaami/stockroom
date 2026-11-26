@@ -97,6 +97,24 @@ section("1 route table")
 EXPECTED_GUARDS = {
     ("GET", "/health/live"): "public", ("GET", "/health/ready"): "public",
     ("POST", "/api/session"): "session", ("GET", "/api/session"): "session", ("DELETE", "/api/session"): "session",
+    ("GET", "/api/auth/oidc/config"): "oidc", ("GET", "/api/auth/oidc/start"): "oidc", ("GET", "/api/auth/oidc/callback"): "oidc",
+    ("GET", "/api/auth/config"): "auth_public",
+    ("POST", "/api/auth/email/verify"): "auth_public",
+    ("POST", "/api/auth/password-reset/request"): "auth_public",
+    ("POST", "/api/auth/password-reset/confirm"): "auth_public",
+    ("POST", "/api/auth/invites/inspect"): "auth_public",
+    ("POST", "/api/auth/invites/accept"): "auth_public",
+    ("POST", "/api/account/password"): "viewer",
+    ("POST", "/api/account/email/verification-request"): "viewer",
+    ("GET", "/api/admin/accounts"): "account_admin",
+    ("POST", "/api/admin/invites"): "account_admin",
+    ("POST", "/api/admin/invites/{invite_id}/resend"): "account_admin",
+    ("POST", "/api/admin/invites/{invite_id}/revoke"): "account_admin",
+    ("PATCH", "/api/admin/accounts/{user_id}/role"): "account_admin",
+    ("POST", "/api/admin/accounts/{user_id}/disable"): "account_admin",
+    ("POST", "/api/admin/accounts/{user_id}/enable"): "account_admin",
+    ("POST", "/api/admin/accounts/{user_id}/revoke-sessions"): "account_admin",
+    ("POST", "/api/admin/accounts/{user_id}/unlock"): "account_admin",
     ("GET", "/api/exchange-rates"): "viewer", ("GET", "/api/items"): "viewer",
     ("GET", "/api/items/{item_id}"): "viewer", ("GET", "/api/items/{item_id}/movements"): "viewer",
     ("GET", "/api/reports/daily-history"): "viewer", ("GET", "/api/reports/saved/{report_id}"): "viewer",
@@ -107,6 +125,15 @@ EXPECTED_GUARDS = {
     # backend/analytics.py: signed-in viewers and operators only; the POST also needs Origin and CSRF (require_viewer).
     ("GET", "/api/analytics/status"): "viewer", ("POST", "/api/analytics/runs"): "viewer",
     ("GET", "/api/analytics/runs/{run_id}"): "viewer", ("GET", "/api/analytics/runs/{run_id}/plots/{name}.png"): "viewer",
+}
+
+AUTH_PUBLIC_PATHS = {
+    "/api/auth/config",
+    "/api/auth/email/verify",
+    "/api/auth/password-reset/request",
+    "/api/auth/password-reset/confirm",
+    "/api/auth/invites/inspect",
+    "/api/auth/invites/accept",
 }
 
 
@@ -126,6 +153,12 @@ for route in app.routes:
     names = dependency_names(route.dependant)
     if route.path == "/api/session":
         guard = "session" if not names else "unexpected-dependency"
+    elif route.path in ("/api/auth/oidc/config", "/api/auth/oidc/start", "/api/auth/oidc/callback"):
+        guard = "oidc" if not names else "unexpected-dependency"
+    elif route.path in AUTH_PUBLIC_PATHS:
+        guard = "auth_public" if not names else "unexpected-dependency"
+    elif "require_account_admin" in names:
+        guard = "account_admin"
     elif "require_operator" in names:
         guard = "operator"
     elif "require_viewer" in names:
@@ -151,9 +184,16 @@ movements_path = item_path + "/movements"
 # ---- 2. anonymous and bad cookies ------------------------------------------------------------------------------
 section("2 anonymous denial")
 for (method, route), guard in sorted(EXPECTED_GUARDS.items()):
-    if guard not in ("viewer", "operator"):
+    if guard not in ("viewer", "operator", "account_admin"):
         continue
-    concrete = route.replace("{item_id}", str(item_id)).replace("{report_id}", "low_stock_value_now").replace("{run_id}", "0" * 32).replace("{name}", "chart")
+    concrete = (
+        route.replace("{item_id}", str(item_id))
+        .replace("{report_id}", "low_stock_value_now")
+        .replace("{run_id}", "0" * 32)
+        .replace("{name}", "chart")
+        .replace("{user_id}", str(VIEWER.id))
+        .replace("{invite_id}", "0" * 32)
+    )
     if route == "/api/reports/daily-history":
         concrete += f"?sku={sku}&start_date=2026-01-01&end_date=2026-01-01"
     body = {} if method in ("POST", "PATCH") else None
@@ -170,6 +210,15 @@ for method, concrete in (("GET", "/api/items"), ("OPTIONS", "/api/items"), ("GET
     reply = anonymous.request(method, concrete, origin=None, cookies=None)
     check(reply.status in (401, 404), f"anonymous {method} {concrete} is not served: HTTP {reply.status}")
 check(anonymous.call("GET", "/api/session", cookies=None)[0] == 401, "GET /api/session without a cookie is 401")
+oidc_cfg = anonymous.request("GET", "/api/auth/oidc/config", origin=None, cookies=None)
+check(oidc_cfg.status == 200 and oidc_cfg.body == {"enabled": False}, f"OIDC is disabled by default: {oidc_cfg.status} {oidc_cfg.body}")
+check(oidc_cfg.headers.get("Cache-Control") == "no-store", "OIDC config response is Cache-Control: no-store")
+for path in ("/api/auth/oidc/start", "/api/auth/oidc/callback"):
+    reply = anonymous.request("GET", path, origin=None, cookies=None)
+    check(reply.status == 404, f"disabled OIDC endpoint GET {path} returns 404: HTTP {reply.status}")
+for path in ("/api/auth/oidc/config", "/api/auth/oidc/start", "/api/auth/oidc/callback"):
+    check(anonymous.request("POST", path, {}, origin=None, cookies=None).status == 403, f"unsafe POST {path} without Origin is 403")
+    check(anonymous.request("POST", path, {}, origin=ORIGIN, cookies=None).status == 401, f"unsafe anonymous POST {path} is 401")
 for junk in ("", "a" * 129, "a" * 5000, "' OR '1'='1", "../../etc/passwd", secrets.token_urlsafe(32)):
     reply = anonymous.request("GET", "/api/items", cookies={COOKIE: junk} if junk else None)
     check(reply.status == 401, f"junk session token of {len(junk)} characters is rejected: HTTP {reply.status}")
@@ -185,7 +234,10 @@ fresh = ctx.anonymous()
 reply = fresh.sign_in(username, password)
 check(reply.status == 200, f"sign-in as operator2: HTTP {reply.status}")
 check(set(reply.body) == {"user", "csrf_token"}, "sign-in body has exactly user and csrf_token")
-check(set(reply.body["user"]) == {"id", "username", "display_name", "role"}, "user object has exactly id, username, display_name, role")
+check(
+    set(reply.body["user"]) == {"id", "username", "display_name", "role", "can_manage_accounts", "email", "email_verified"},
+    "user object has exactly id, username, display_name, role, can_manage_accounts, email, email_verified",
+)
 check(reply.body["user"]["id"] == OP2.id and reply.body["user"]["role"] == "operator", "sign-in names the right account")
 check(fresh.token not in reply.text and password not in reply.text and "argon2" not in reply.text, "no token, password or hash in the body")
 check(len(fresh.token) >= 40 and len(reply.body["csrf_token"]) >= 40 and fresh.token != reply.body["csrf_token"], "token and CSRF token are long and distinct")
@@ -490,7 +542,7 @@ check(attempt(lock_name).status == 401 and rows("SELECT failure_count FROM publi
       "the counter restarted after the success")
 # input validation on the sign-in endpoint
 for bad_body in ({}, {"username": "a"}, {"username": "a", "password": "b", "extra": 1}, {"username": 1, "password": "x"},
-                 {"username": "a" * 201, "password": "x"}, {"username": "x", "password": "p" * 257}, {"username": "", "password": "x"}):
+                 {"username": "a" * 255, "password": "x"}, {"username": "x", "password": "p" * 257}, {"username": "", "password": "x"}):
     check(anonymous.call("POST", "/api/session", bad_body, cookies=None)[0] == 422, f"malformed sign-in body {sorted(bad_body)} is 422")
 run("DELETE FROM public.auth_login_throttle WHERE username_key IN (%s, %s)", (unknown, lock_name))
 
@@ -512,11 +564,26 @@ section("10 application role privileges")
 MATRIX = (
     ("public.app_users", "SELECT", True), ("public.app_users", "INSERT", False), ("public.app_users", "UPDATE", False),
     ("public.app_users", "DELETE", False), ("public.app_users", "TRUNCATE", False),
+    ("public.app_user_oidc_identities", "SELECT", True), ("public.app_user_oidc_identities", "INSERT", False),
+    ("public.app_user_oidc_identities", "UPDATE", False), ("public.app_user_oidc_identities", "DELETE", False),
+    ("public.app_user_oidc_identities", "TRUNCATE", False),
     ("public.auth_sessions", "SELECT", True), ("public.auth_sessions", "INSERT", True), ("public.auth_sessions", "DELETE", True),
     ("public.auth_sessions", "UPDATE", False), ("public.auth_sessions", "TRUNCATE", False),
     ("public.auth_login_throttle", "SELECT", True), ("public.auth_login_throttle", "INSERT", True),
     ("public.auth_login_throttle", "DELETE", True), ("public.auth_login_throttle", "UPDATE", False),
     ("public.auth_login_throttle", "TRUNCATE", False),
+    ("public.auth_oidc_states", "SELECT", True), ("public.auth_oidc_states", "INSERT", True),
+    ("public.auth_oidc_states", "DELETE", True), ("public.auth_oidc_states", "UPDATE", False),
+    ("public.auth_oidc_states", "TRUNCATE", False),
+    ("public.auth_account_invites", "SELECT", True), ("public.auth_account_invites", "INSERT", True),
+    ("public.auth_account_invites", "DELETE", True), ("public.auth_account_invites", "UPDATE", False),
+    ("public.auth_account_invites", "TRUNCATE", False),
+    ("public.auth_action_tokens", "SELECT", True), ("public.auth_action_tokens", "INSERT", True),
+    ("public.auth_action_tokens", "DELETE", True), ("public.auth_action_tokens", "UPDATE", False),
+    ("public.auth_action_tokens", "TRUNCATE", False),
+    ("public.auth_action_throttle", "SELECT", True), ("public.auth_action_throttle", "INSERT", True),
+    ("public.auth_action_throttle", "DELETE", True), ("public.auth_action_throttle", "UPDATE", False),
+    ("public.auth_action_throttle", "TRUNCATE", False),
 )
 for table, privilege, wanted in MATRIX:
     allowed = rows("SELECT has_table_privilege(current_user, %s, %s) AS allowed", (table, privilege))[0]["allowed"]
@@ -527,11 +594,27 @@ COLUMNS = (
     ("auth_sessions", "user_password_changed_at", False),
     ("auth_login_throttle", "failure_count", True), ("auth_login_throttle", "window_started_at", True),
     ("auth_login_throttle", "locked_until", True), ("auth_login_throttle", "username_key", False),
-    ("app_users", "password_hash", False), ("app_users", "role", False), ("app_users", "disabled", False),
+    ("app_users", "password_hash", True), ("app_users", "role", True), ("app_users", "disabled", True),
+    ("app_users", "password_changed_at", True), ("app_users", "email", True), ("app_users", "email_verified_at", True),
+    ("app_users", "can_manage_accounts", False), ("app_users", "username", False), ("app_users", "display_name", False),
+    ("app_users", "id", False), ("app_users", "created_at", False), ("app_users", "invited_by_user_id", False),
+    ("app_user_oidc_identities", "issuer", False), ("app_user_oidc_identities", "subject", False), ("app_user_oidc_identities", "user_id", False),
+    ("auth_account_invites", "token_hash", True), ("auth_account_invites", "expires_at", True),
+    ("auth_account_invites", "accepted_at", True), ("auth_account_invites", "accepted_user_id", True), ("auth_account_invites", "revoked_at", True),
+    ("auth_account_invites", "id", False), ("auth_account_invites", "username", False), ("auth_account_invites", "email", False),
+    ("auth_account_invites", "role", False), ("auth_account_invites", "invited_by_user_id", False),
+    ("auth_action_throttle", "attempt_count", True), ("auth_action_throttle", "window_started_at", True),
+    ("auth_action_throttle", "locked_until", True), ("auth_action_throttle", "scope", False), ("auth_action_throttle", "throttle_key", False),
 )
 for table, column, wanted in COLUMNS:
     allowed = rows("SELECT has_column_privilege(current_user, %s, %s, 'UPDATE') AS allowed", (f"public.{table}", column))[0]["allowed"]
     check(allowed is wanted, f"UPDATE on {table}.{column} should be {wanted}")
+# Migration 0006: app_users INSERT is column-scoped and never includes can_manage_accounts or disabled.
+for column, wanted in (("username", True), ("display_name", True), ("role", True), ("password_hash", True),
+                       ("email", True), ("email_verified_at", True), ("invited_by_user_id", True),
+                       ("can_manage_accounts", False), ("disabled", False), ("id", False), ("created_at", False), ("password_changed_at", False)):
+    allowed = rows("SELECT has_column_privilege(current_user, 'public.app_users', %s, 'INSERT') AS allowed", (column,))[0]["allowed"]
+    check(allowed is wanted, f"INSERT on app_users.{column} should be {wanted}")
 # Migration 0004: the revision snapshot is written at INSERT only. SELECT and INSERT yes, UPDATE and REFERENCES no.
 for privilege, wanted in (("SELECT", True), ("INSERT", True), ("UPDATE", False), ("REFERENCES", False)):
     allowed = rows("SELECT has_column_privilege(current_user, 'public.auth_sessions', 'user_password_changed_at', %s) AS allowed", (privilege,))[0]["allowed"]
@@ -545,16 +628,29 @@ check(error_of("INSERT INTO public.auth_sessions (token_hash, user_id, csrf_toke
                "SELECT %s, u.id, %s, now(), now(), now() + interval '1 hour' FROM public.app_users u WHERE u.id = %s",
                (hashlib.sha256(secrets.token_bytes(16)).digest(), secrets.token_urlsafe(32), OP2.id))[0] == "23502",
       "a session row without the revision snapshot is refused (NOT NULL, no default)")
-check(rows("SELECT has_sequence_privilege(current_user, 'public.app_users_id_seq', 'USAGE') AS a")[0]["a"] is False, "no USAGE on the account id sequence")
-for label, sql in (("insert an account", "INSERT INTO public.app_users (username, display_name, role, password_hash) VALUES ('intruder-x', 'Intruder', 'operator', '$argon2id$x')"),
-                   ("promote an account", "UPDATE public.app_users SET role = 'operator' WHERE false"),
+check(rows("SELECT has_sequence_privilege(current_user, 'public.app_users_id_seq', 'USAGE') AS a")[0]["a"] is True, "USAGE on the account id sequence for invite acceptance")
+check(rows("SELECT has_sequence_privilege(current_user, 'public.app_users_id_seq', 'UPDATE') AS a")[0]["a"] is False, "no UPDATE on the account id sequence")
+for label, sql in (("insert an account with can_manage_accounts", "INSERT INTO public.app_users (username, display_name, role, password_hash, can_manage_accounts) VALUES ('intruder-x', 'Intruder', 'operator', '$argon2id$x', true)"),
+                   ("grant can_manage_accounts via UPDATE", "UPDATE public.app_users SET can_manage_accounts = true WHERE false"),
+                   ("rename an account username", "UPDATE public.app_users SET username = 'renamed' WHERE false"),
+                   ("rewrite invited_by_user_id", "UPDATE public.app_users SET invited_by_user_id = 1 WHERE false"),
                    ("delete an account", "DELETE FROM public.app_users WHERE false"),
+                   ("insert an OIDC identity mapping", "INSERT INTO public.app_user_oidc_identities (issuer, subject, user_id) VALUES ('https://issuer.example', 'sub-intruder', 1)"),
+                   ("update an OIDC identity mapping", "UPDATE public.app_user_oidc_identities SET subject = 'x' WHERE false"),
+                   ("delete an OIDC identity mapping", "DELETE FROM public.app_user_oidc_identities WHERE false"),
                    ("extend a session", "UPDATE public.auth_sessions SET expires_at = now() WHERE false"),
                    ("move a session to another user", "UPDATE public.auth_sessions SET user_id = 1 WHERE false"),
                    ("edit a CSRF token", "UPDATE public.auth_sessions SET csrf_token = 'x' WHERE false"),
                    ("rewrite a session's password revision", "UPDATE public.auth_sessions SET user_password_changed_at = now() WHERE false"),
                    ("rename a throttle key", "UPDATE public.auth_login_throttle SET username_key = 'x' WHERE false"),
-                   ("truncate sessions", "TRUNCATE public.auth_sessions")):
+                   ("update an OIDC state row", "UPDATE public.auth_oidc_states SET nonce = 'x' WHERE false"),
+                   ("rewrite invite recipient email", "UPDATE public.auth_account_invites SET email = 'x@example.com' WHERE false"),
+                   ("update an action token row", "UPDATE public.auth_action_tokens SET target_email = 'x@example.com' WHERE false"),
+                   ("rename an action throttle key", "UPDATE public.auth_action_throttle SET throttle_key = 'x' WHERE false"),
+                   ("truncate sessions", "TRUNCATE public.auth_sessions"),
+                   ("truncate OIDC states", "TRUNCATE public.auth_oidc_states"),
+                   ("truncate invites", "TRUNCATE public.auth_account_invites"),
+                   ("truncate action tokens", "TRUNCATE public.auth_action_tokens")):
     check(error_of(sql)[0] == "42501", f"the application role cannot {label}")
 check(rows("SELECT count(*) AS n FROM public.app_users WHERE username = 'intruder-x'")[0]["n"] == 0, "no intruder account exists")
 check(rows("SELECT count(*) AS n FROM public.auth_sessions s WHERE s.expires_at <= s.created_at OR length(s.csrf_token) < 16")[0]["n"] == 0, "stored sessions satisfy their constraints")

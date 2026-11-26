@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Takes a logical backup (pg_dump custom format) of the running Compose database.
 
@@ -125,7 +125,7 @@ try {
         'Restoring recreates data, schema, owners, and table/column/sequence/schema privileges, but not login credentials.'
     )
     if ($excludedTables.Count -gt 0) {
-        $limitations += 'Rows of auth_sessions and auth_login_throttle are not in the dump: a restore signs every user out and clears sign-in lockouts.'
+        $limitations += "Rows of $($excludedTables -join ', ') are not in the dump: a restore signs every user out, clears sign-in lockouts, and clears in-flight OIDC flows."
     }
     if (@($roles | Where-Object { $_.name -eq 'inventory_analytics' }).Count -gt 0) {
         $limitations += 'Role settings (login right, password, connection limit, statement_timeout, read-only default, search_path) are not in the dump: re-run scripts/Set-AnalyticsAccess.ps1 -Enable after a recovery.'

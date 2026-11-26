@@ -268,7 +268,7 @@ try {
         'Restore drills recreate an isolated database and reuse server-level roles (inventory_app, inventory_analytics).'
     )
     if ($excludedTables.Count -gt 0) {
-        $limitations += 'Rows of public.auth_sessions and public.auth_login_throttle are excluded from the dump: recovery signs all users out and clears login lockouts.'
+        $limitations += "Rows of $($excludedTables -join ', ') are excluded from the dump: recovery signs all users out, clears login lockouts, and clears in-flight OIDC flows."
     }
 
     $manifest = [ordered]@{

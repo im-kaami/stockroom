@@ -35,6 +35,24 @@ services:
       retries: 30
       start_period: 5s
 
+  mail:
+    image: ${TEST_PROJECT_NAME}-verifier
+    labels: *disposable
+    command: ["python", "/app/test_mail_server.py"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      TEST_MAIL_HOSTNAME: mail
+      TEST_MAIL_CA_PATH: /mail-tls/ca.pem
+    volumes:
+      - test_mail_tls:/mail-tls
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8025/health', timeout=5)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
   backend:
     image: ${TEST_PROJECT_NAME}-backend
     build:
@@ -52,9 +70,22 @@ services:
       # fixed loopback value (a configured entry, not a bypass: any other Origin is refused).
       AUTH_COOKIE_SECURE: "false"
       AUTH_ALLOWED_ORIGINS: &test_auth_origin http://127.0.0.1:3190
+      MAIL_ENABLED: "true"
+      MAIL_PUBLIC_BASE_URL: *test_auth_origin
+      MAIL_FROM_ADDRESS: no-reply@stockroom.test
+      MAIL_FROM_NAME: Stockroom Test
+      MAIL_SMTP_HOST: mail
+      MAIL_SMTP_PORT: "587"
+      MAIL_SMTP_SECURITY: starttls
+      MAIL_SMTP_CA_FILE: /mail-tls/ca.pem
+      ORG_ACCESS_SYNC_ENABLED: "false"
+    volumes:
+      - test_mail_tls:/mail-tls:ro
     networks: [internal]
     depends_on:
       db:
+        condition: service_healthy
+      mail:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=8)"]
@@ -94,8 +125,8 @@ services:
         WORKDIR /app
         COPY requirements.txt .
         RUN pip install --no-cache-dir -r requirements.txt
-        COPY main.py analytics.py auth.py manage_users.py exchange.py test_support.py verify_*.py ./
-        RUN useradd --create-home appuser
+        COPY main.py analytics.py auth.py oidc.py mailer.py session_revocation.py access_sync.py accounts.py manage_users.py exchange.py test_support.py test_mail_server.py test_mailer.py test_oidc.py test_accounts.py test_session_revocation.py test_access_sync.py verify_*.py ./
+        RUN useradd --create-home appuser && mkdir -p /mail-tls && chown appuser:appuser /mail-tls
         USER appuser
     labels: *disposable
     environment:
@@ -108,9 +139,10 @@ services:
       TEST_DB_MARKER: disposable-test:${TEST_PROJECT_NAME}
       TEST_API_BASE_URL: http://backend:8000
       TEST_PROXY_BASE_URL: http://frontend
+      TEST_MAIL_API_URL: http://mail:8025
       # Send this as the Origin header on every unsafe request (it is the backend's allowed origin).
       TEST_AUTH_ORIGIN: *test_auth_origin
-      TEST_EXPECTED_SCHEMA_VERSION: ${TEST_EXPECTED_SCHEMA_VERSION:-4}
+      TEST_EXPECTED_SCHEMA_VERSION: ${TEST_EXPECTED_SCHEMA_VERSION:-7}
     networks: [internal]
 
 networks:
@@ -122,4 +154,6 @@ networks:
 
 volumes:
   test_db_data:
+    labels: *disposable
+  test_mail_tls:
     labels: *disposable

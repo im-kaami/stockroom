@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
   <title>Stockroom &mdash; Inventory</title>
-  <link rel="stylesheet" href="/styles.css?v=20261121-2">
-  <script src="/app.js?v=20261121-2" defer></script>
+  <link rel="stylesheet" href="/styles.css?v=20261123-5">
+  <script src="/app.js?v=20261123-5" defer></script>
 </head>
 <body>
   <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false"><defs>
@@ -22,6 +22,7 @@
       <div id="app-navigation" class="navigation" hidden><nav class="tab-list" role="tablist" aria-label="Main navigation">
         <button id="tab-inventory" role="tab" aria-controls="panel-inventory" aria-selected="true" tabindex="0" data-tab="inventory">Inventory</button>
         <button id="tab-reports" role="tab" aria-controls="panel-reports" aria-selected="false" tabindex="-1" data-tab="reports">Reports &amp; Analytics</button>
+        <button id="tab-accounts" class="account-admin-only" role="tab" aria-controls="panel-accounts" aria-selected="false" tabindex="-1" data-tab="accounts" hidden>Accounts</button>
       </nav></div>
       <div id="session-bar" class="session-bar" hidden>
         <button id="header-add-item" type="button" class="write-only header-add" data-open="add"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-plus"></use></svg>Add item</button>
@@ -29,10 +30,11 @@
           <button id="account-menu-button" type="button" class="secondary small account-trigger" aria-haspopup="true" aria-expanded="false" aria-controls="account-menu-panel"><span id="account-trigger-label"></span><svg class="icon chevron" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
           <div id="account-menu-panel" class="account-panel surface" aria-label="Account menu" hidden>
             <div class="account-identity">
-              <p class="session-identity"><span class="session-name"><span id="session-name"></span><small id="session-username"></small></span></p>
+              <p class="session-identity"><span class="session-name"><span id="session-name"></span><small id="session-username"></small><small id="session-email" hidden></small></span></p>
               <span id="session-role" class="role-badge"></span>
             </div>
             <div class="account-actions">
+              <button id="open-account-settings" type="button" class="secondary small" data-open="account">Account settings</button>
               <button id="logout" type="button" class="secondary small">Sign out</button>
             </div>
           </div>
@@ -51,12 +53,70 @@
       <div class="auth-heading"><h1 id="signin-heading">Sign in</h1><p>Use your Stockroom account to view or manage inventory.</p></div>
       <form id="signin-form" novalidate><fieldset id="signin-fields"><legend class="sr-only">Account sign-in</legend>
         <div class="auth-fields">
-          <label>Username<input id="signin-username" name="username" type="text" required maxlength="200" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="signin-message"></label>
+          <label>Username or email<input id="signin-username" name="username" type="text" required maxlength="254" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="signin-message"></label>
           <label>Password<input id="signin-password" name="password" type="password" required maxlength="256" autocomplete="current-password" aria-describedby="signin-message"></label>
         </div>
         <p id="signin-message" class="feedback" role="alert"></p>
-        <div class="auth-actions"><button id="signin-submit" type="submit">Sign in</button></div>
+        <div class="auth-actions">
+          <button id="signin-submit" type="submit">Sign in</button>
+          <button id="forgot-password-toggle" type="button" class="row-action" hidden>Forgot password?</button>
+        </div>
       </fieldset></form>
+      <form id="forgot-password-form" class="auth-subform" novalidate hidden><fieldset id="forgot-password-fields"><legend class="sr-only">Reset password request</legend>
+        <div class="auth-heading"><h2>Reset your password</h2><p>Enter the verified email address on your Stockroom account.</p></div>
+        <div class="auth-fields">
+          <label>Verified email<input id="forgot-email" name="email" type="email" required maxlength="254" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="forgot-message"></label>
+        </div>
+        <p id="forgot-message" class="feedback" role="status" aria-live="polite"></p>
+        <div class="auth-actions">
+          <button id="forgot-submit" type="submit">Send reset link</button>
+          <button id="forgot-cancel" type="button" class="secondary">Back to sign in</button>
+        </div>
+      </fieldset></form>
+      <div id="oidc-signin-section" class="auth-oidc" hidden>
+        <div class="auth-divider" aria-hidden="true"><span>or</span></div>
+        <a id="oidc-signin" class="external-button secondary auth-oidc-button" href="/api/auth/oidc/start">Continue with Single Sign-On</a>
+      </div>
+    </section>
+    <section id="invite-panel" class="auth-card surface" aria-labelledby="invite-heading" hidden>
+      <div class="auth-heading"><h1 id="invite-heading">Activate your account</h1><p id="invite-summary">Checking your invitation&hellip;</p></div>
+      <form id="invite-form" novalidate hidden><fieldset id="invite-fields"><legend class="sr-only">Set account password</legend>
+        <div class="auth-fields">
+          <label>New password<input id="invite-password" name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" aria-describedby="invite-password-help invite-message"><small id="invite-password-help">Use 12 to 256 characters. Do not reuse your username or email.</small></label>
+          <label>Confirm password<input id="invite-confirm" name="confirm_password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" aria-describedby="invite-message"></label>
+        </div>
+        <p id="invite-message" class="feedback" role="alert"></p>
+        <div class="auth-actions">
+          <button id="invite-submit" type="submit">Create account</button>
+          <button id="invite-back" type="button" class="secondary">Back to sign in</button>
+        </div>
+      </fieldset></form>
+      <div id="invite-error-actions" class="auth-actions" hidden>
+        <p id="invite-error-message" class="feedback error" role="alert"></p>
+        <button id="invite-error-back" type="button" class="secondary">Back to sign in</button>
+      </div>
+    </section>
+    <section id="reset-panel" class="auth-card surface" aria-labelledby="reset-heading" hidden>
+      <div class="auth-heading"><h1 id="reset-heading">Set a new password</h1><p>Choose a new password for your Stockroom account. All existing sessions will be signed out.</p></div>
+      <form id="reset-form" novalidate><fieldset id="reset-fields"><legend class="sr-only">New password</legend>
+        <div class="auth-fields">
+          <label>New password<input id="reset-password" name="new_password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" aria-describedby="reset-password-help reset-message"><small id="reset-password-help">Use 12 to 256 characters.</small></label>
+          <label>Confirm password<input id="reset-confirm" name="confirm_password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" aria-describedby="reset-message"></label>
+        </div>
+        <p id="reset-message" class="feedback" role="alert"></p>
+        <div class="auth-actions">
+          <button id="reset-submit" type="submit">Update password</button>
+          <button id="reset-back" type="button" class="secondary">Back to sign in</button>
+        </div>
+      </fieldset></form>
+    </section>
+    <section id="verify-email-panel" class="auth-card surface" aria-labelledby="verify-email-heading" hidden>
+      <div class="auth-heading"><h1 id="verify-email-heading">Verify your email address</h1><p id="verify-email-summary">Confirm below to link this email address to your Stockroom account.</p></div>
+      <p id="verify-email-message" class="feedback" role="status" aria-live="polite"></p>
+      <div class="auth-actions">
+        <button id="verify-email-confirm" type="button">Confirm email address</button>
+        <button id="verify-email-continue" type="button" class="secondary">Continue to Stockroom</button>
+      </div>
     </section>
     <div id="app-content" hidden>
     <p id="global-message" class="feedback" role="status" aria-live="polite"></p>
@@ -192,6 +252,75 @@
         <div id="reports-catalog" class="reports-list" role="list" aria-label="Available reports"></div>
       </section>
       <p class="reports-note">Nightly checks cover the saved questions in InsightForge and the item history endpoint. Open an item from Inventory to see its <strong>Daily report</strong>.</p>
+    </section>
+
+    <section id="panel-account" aria-labelledby="account-title" hidden>
+      <div class="page-heading">
+        <div>
+          <h1 id="account-title">Account settings</h1>
+          <p>Manage your verified email address and Stockroom password.</p>
+        </div>
+        <button class="secondary" type="button" data-open="inventory"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-back"></use></svg>Back to inventory</button>
+      </div>
+      <div class="account-settings-grid">
+        <section class="surface form-surface" aria-labelledby="account-email-heading">
+          <div class="section-intro"><h2 id="account-email-heading">Email address</h2><p id="account-email-status">No verified email address linked yet.</p></div>
+          <p id="account-email-unavailable" class="context-message" hidden>Email delivery is not configured on this server, so email verification is currently unavailable.</p>
+          <form id="account-email-form" class="narrow-form" novalidate><fieldset id="account-email-fields"><legend class="sr-only">Verify email address</legend>
+            <div class="field-grid">
+              <label class="full">Email address<input id="account-email-input" name="email" type="email" required maxlength="254" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="you@example.com"></label>
+            </div>
+            <div class="form-actions"><button id="account-email-submit" type="submit">Send verification link</button></div>
+          </fieldset></form>
+          <p id="account-email-message" class="feedback" role="status" aria-live="polite"></p>
+        </section>
+        <section class="surface form-surface" aria-labelledby="account-password-heading">
+          <div class="section-intro"><h2 id="account-password-heading">Change password</h2><p>Changing your password keeps this browser signed in and revokes all other Stockroom sessions.</p></div>
+          <form id="change-password-form" class="narrow-form" novalidate><fieldset id="change-password-fields"><legend class="sr-only">Change password</legend>
+            <div class="field-grid">
+              <label class="full">Current password<input id="current-password" name="current_password" type="password" required maxlength="256" autocomplete="current-password"></label>
+              <label class="full">New password<input id="new-password" name="new_password" type="password" required minlength="12" maxlength="256" autocomplete="new-password" aria-describedby="new-password-help"><small id="new-password-help">Use 12 to 256 characters. Do not reuse your username or email.</small></label>
+              <label class="full">Confirm new password<input id="confirm-new-password" name="confirm_password" type="password" required minlength="12" maxlength="256" autocomplete="new-password"></label>
+            </div>
+            <div class="form-actions"><button id="change-password-submit" type="submit">Update password</button></div>
+          </fieldset></form>
+          <p id="change-password-message" class="feedback" role="status" aria-live="polite"></p>
+        </section>
+      </div>
+    </section>
+
+    <section id="panel-accounts" role="tabpanel" aria-labelledby="tab-accounts" hidden>
+      <div class="page-heading">
+        <div>
+          <h1>Accounts</h1>
+          <p>Invite new Stockroom users and manage non-admin roles, access, lockouts and sessions.</p>
+        </div>
+        <button id="refresh-accounts" class="secondary small" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>Refresh accounts</button>
+      </div>
+      <p id="accounts-message" class="feedback" role="status" aria-live="polite"></p>
+      <section class="surface form-surface accounts-invite-surface" aria-labelledby="admin-invite-heading">
+        <div class="section-intro"><h2 id="admin-invite-heading">Invite user</h2><p>Recipients receive a single-use link to set their own password. Account-admin access is managed only via the CLI.</p></div>
+        <p id="admin-mail-unavailable" class="context-message" hidden>Email delivery is not configured on this server. Configure SMTP before sending invitations.</p>
+        <form id="admin-invite-form" novalidate><fieldset id="admin-invite-fields"><legend class="sr-only">Send user invitation</legend>
+          <div class="field-grid">
+            <label>Username<input id="admin-invite-username" name="username" type="text" required minlength="3" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="e.g. jane.doe"></label>
+            <label>Display name<input id="admin-invite-display-name" name="display_name" type="text" required maxlength="100" autocomplete="off" placeholder="e.g. Jane Doe"></label>
+            <label>Email address<input id="admin-invite-email" name="email" type="email" required maxlength="254" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="jane@example.com"></label>
+            <label>Inventory role<select id="admin-invite-role" name="role"><option value="viewer">Viewer &mdash; read-only</option><option value="operator">Operator &mdash; full inventory</option></select></label>
+          </div>
+          <div class="form-actions"><button id="admin-invite-submit" type="submit">Send invitation</button></div>
+        </fieldset></form>
+        <p id="admin-invite-message" class="feedback" role="status" aria-live="polite"></p>
+      </section>
+      <section class="surface accounts-table-surface" aria-labelledby="admin-invites-heading">
+        <div class="list-meta"><h2 id="admin-invites-heading">Pending invitations</h2><span id="admin-invites-count" class="list-message">0 pending</span></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Pending invitations"><table class="accounts-table"><caption class="sr-only">Pending user invitations</caption><thead><tr><th scope="col">Username</th><th scope="col">Display name</th><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Invited by</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead><tbody id="admin-invites-body"></tbody></table></div>
+        <p id="admin-invites-empty" class="list-message">No pending invitations.</p>
+      </section>
+      <section class="surface accounts-table-surface" aria-labelledby="admin-accounts-heading">
+        <div class="list-meta"><h2 id="admin-accounts-heading">User accounts</h2><span id="admin-accounts-count" class="list-message">0 accounts</span></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="User accounts"><table class="accounts-table"><caption class="sr-only">Stockroom user accounts</caption><thead><tr><th scope="col">Account</th><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead><tbody id="admin-accounts-body"></tbody></table></div>
+      </section>
     </section>
     </div>
   </main>

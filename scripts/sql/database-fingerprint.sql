@@ -7,13 +7,15 @@
 --
 -- Hashed tables: items and stock_movements (required), plus optional tables
 -- that are hashed only when they exist in public:
---   learning_notes    legacy practice table (absent from fresh databases)
---   schema_migrations migration ledger (absent before migrations are adopted)
---   app_users         accounts, FULL rows including password hashes. Only the
---                     row count and a SHA-256 appear in the output.
--- auth_sessions and auth_login_throttle are covered by the schema sections but
--- their ROWS are deliberately not hashed: they are ephemeral, a backup excludes
--- their data, and a recovery signs everybody out.
+--   learning_notes            legacy practice table (absent from fresh databases)
+--   schema_migrations         migration ledger (absent before migrations are adopted)
+--   app_users                 accounts, FULL rows including password hashes. Only the
+--                             row count and a SHA-256 appear in the output.
+--   app_user_oidc_identities  admin-managed OIDC (issuer, subject) mappings (migration 0005).
+-- auth_sessions, auth_login_throttle, auth_oidc_states, auth_account_invites,
+-- auth_action_tokens and auth_action_throttle are covered by the schema sections
+-- but their ROWS are deliberately not hashed: they are ephemeral, a backup excludes their
+-- data, and a recovery signs everybody out.
 -- An absent optional table has no key under 'tables' (it is not reported as
 -- empty). A database with only the original three tables therefore yields
 -- exactly the same JSON shape and hashes as before the optional tables were
@@ -51,6 +53,10 @@ SELECT EXISTS (SELECT 1 FROM pg_class
                WHERE relnamespace = 'public'::regnamespace AND relname = 'schema_migrations' AND relkind IN ('r', 'p')) AS has_migrations,
        EXISTS (SELECT 1 FROM pg_class
                WHERE relnamespace = 'public'::regnamespace AND relname = 'app_users' AND relkind IN ('r', 'p')) AS has_users,
+       EXISTS (SELECT 1 FROM pg_class
+               WHERE relnamespace = 'public'::regnamespace AND relname = 'app_user_oidc_identities' AND relkind IN ('r', 'p')) AS has_oidc_identities,
+       EXISTS (SELECT 1 FROM pg_class
+               WHERE relnamespace = 'public'::regnamespace AND relname = 'org_access_sync_state' AND relkind IN ('r', 'p')) AS has_org_access_sync_state,
        EXISTS (SELECT 1 FROM pg_attribute
                WHERE attrelid = to_regclass('public.stock_movements') AND attname = 'actor_user_id' AND NOT attisdropped) AS has_actor,
        EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'analytics') AS has_analytics
@@ -84,6 +90,24 @@ FROM public.app_users t
 \gset
 \else
 \set users_json null
+\endif
+
+\if :has_oidc_identities
+SELECT jsonb_build_object('rows', count(*),
+           'sha256', encode(sha256(convert_to(coalesce(string_agg(t::text, E'\n' ORDER BY t.issuer COLLATE "C", t.subject COLLATE "C"), ''), 'UTF8')), 'hex'))::text AS oidc_identities_json
+FROM public.app_user_oidc_identities t
+\gset
+\else
+\set oidc_identities_json null
+\endif
+
+\if :has_org_access_sync_state
+SELECT jsonb_build_object('rows', count(*),
+           'sha256', encode(sha256(convert_to(coalesce(string_agg(t::text, E'\n' ORDER BY t.id), ''), 'UTF8')), 'hex'))::text AS org_access_sync_state_json
+FROM public.org_access_sync_state t
+\gset
+\else
+\set org_access_sync_state_json null
 \endif
 
 -- ROW(...)::text prints exactly like the table row did before the actor columns were
@@ -291,7 +315,9 @@ SELECT jsonb_build_object(
             'original_columns_sha256', nullif(:'movements_original_sha256', 'null')),
         'learning_notes', :'notes_json'::jsonb,
         'schema_migrations', :'migrations_json'::jsonb,
-        'app_users', :'users_json'::jsonb
+        'app_users', :'users_json'::jsonb,
+        'app_user_oidc_identities', :'oidc_identities_json'::jsonb,
+        'org_access_sync_state', :'org_access_sync_state_json'::jsonb
     )),
     'invariants', jsonb_build_object(
         'items_where_quantity_differs_from_movement_sum',
@@ -335,7 +361,9 @@ SELECT jsonb_build_object(
              FROM (SELECT relname AS x FROM rel
                    WHERE relkind IN ('r', 'p')
                      AND relname NOT IN ('items', 'stock_movements', 'learning_notes', 'schema_migrations',
-                                         'app_users', 'auth_sessions', 'auth_login_throttle')
+                                         'app_users', 'app_user_oidc_identities', 'org_access_sync_state',
+                                         'auth_sessions', 'auth_login_throttle', 'auth_oidc_states',
+                                         'auth_account_invites', 'auth_action_tokens', 'auth_action_throttle')
                    UNION ALL
                    SELECT 'analytics.' || relname FROM arel WHERE relkind <> 'v') u),
         'schemas_not_covered',

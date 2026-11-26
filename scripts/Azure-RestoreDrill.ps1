@@ -548,6 +548,7 @@ SELECT json_build_object(
     foreach ($t in @($reference.tables.PSObject.Properties.Name)) { $rows[$t] = $reference.tables.PSObject.Properties[$t].Value.rows }
 
     $hasRevision = $manifestColumns -contains 'auth_sessions.user_password_changed_at'
+    $hasAccountAdmin = $manifestColumns -contains 'app_users.can_manage_accounts'
     $revisionName = if ($hasRevision) { ', user_password_changed_at' } else { '' }
     $revisionFromUser = if ($hasRevision) { ', u.password_changed_at' } else { '' }
     $revisionNow = if ($hasRevision) { ', now()' } else { '' }
@@ -595,12 +596,33 @@ SELECT json_build_object(
         @{ RoleKey = 'app'; Role = $AppUser; Tables = @('schema_migrations'); Name = 'cannot delete from schema_migrations'; Sql = 'DELETE FROM public.schema_migrations WHERE false'; Expect = 'denied' },
         @{ RoleKey = 'app'; Role = $AppUser; Tables = @(); Name = 'cannot create tables in public'; Sql = 'CREATE TABLE public.drill_must_fail (i integer)'; Expect = 'denied' },
 
-        # ---- accounts, sessions, throttle, actor audit (0002 & 0004) ----
-        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'reads app_users'; Sql = 'SELECT count(*) FROM public.app_users'; Expect = 'line'; Rows = 'app_users' },
-        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot insert app_users'; Sql = "INSERT INTO public.app_users (username, display_name, role, password_hash) SELECT 'drill', 'Drill', 'viewer', 'x' WHERE false"; Expect = 'denied' },
-        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.role'; Sql = "UPDATE public.app_users SET role = 'operator' WHERE false"; Expect = 'denied' },
-        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.password_hash'; Sql = "UPDATE public.app_users SET password_hash = 'x' WHERE false"; Expect = 'denied' },
-        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.disabled'; Sql = 'UPDATE public.app_users SET disabled = false WHERE false'; Expect = 'denied' },
+        # ---- accounts, sessions, throttle, actor audit (0002, 0004, 0006) ----
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'reads app_users'; Sql = 'SELECT count(*) FROM public.app_users'; Expect = 'line'; Rows = 'app_users' }
+    )
+    if ($hasAccountAdmin) {
+        $checks += @(
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'inserts app_users allowed columns (no row)'; Sql = "INSERT INTO public.app_users (username, display_name, role, password_hash, email, email_verified_at, invited_by_user_id) SELECT 'drill', 'Drill', 'viewer', 'x', 'drill@example.com', now(), 1 WHERE false"; Expect = 'line'; Line = '^INSERT 0 0$' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'has USAGE on app_users_id_seq'; Sql = "SELECT has_sequence_privilege('$AppUser', 'public.app_users_id_seq', 'USAGE')"; Expect = 'line'; Line = '^t$' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot insert app_users.can_manage_accounts'; Sql = "INSERT INTO public.app_users (username, display_name, role, password_hash, can_manage_accounts) SELECT 'drill', 'Drill', 'viewer', 'x', true WHERE false"; Expect = 'denied' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'updates app_users allowed lifecycle columns (no row)'; Sql = "UPDATE public.app_users SET role = 'operator', password_hash = 'x', disabled = false, password_changed_at = now(), email = NULL, email_verified_at = NULL WHERE false"; Expect = 'line'; Line = '^UPDATE 0$' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.can_manage_accounts'; Sql = 'UPDATE public.app_users SET can_manage_accounts = true WHERE false'; Expect = 'denied' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.username'; Sql = "UPDATE public.app_users SET username = 'x' WHERE false"; Expect = 'denied' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.display_name'; Sql = "UPDATE public.app_users SET display_name = 'x' WHERE false"; Expect = 'denied' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.created_at'; Sql = 'UPDATE public.app_users SET created_at = now() WHERE false'; Expect = 'denied' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.invited_by_user_id'; Sql = 'UPDATE public.app_users SET invited_by_user_id = NULL WHERE false'; Expect = 'denied' },
+            @{ RoleKey = 'admin'; Role = $AdminUser; Tables = @('app_users'); RequireRows = @('app_users'); Name = 'cannot change app_users.invited_by_user_id (trigger, 23001)'
+               Sql = 'UPDATE public.app_users SET invited_by_user_id = CASE WHEN invited_by_user_id IS NULL THEN (SELECT min(id) FROM public.app_users) ELSE NULL END WHERE id = (SELECT min(id) FROM public.app_users)'; Expect = 'state'; State = '23001' }
+        )
+    }
+    else {
+        $checks += @(
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot insert app_users'; Sql = "INSERT INTO public.app_users (username, display_name, role, password_hash) SELECT 'drill', 'Drill', 'viewer', 'x' WHERE false"; Expect = 'denied' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.role'; Sql = "UPDATE public.app_users SET role = 'operator' WHERE false"; Expect = 'denied' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.password_hash'; Sql = "UPDATE public.app_users SET password_hash = 'x' WHERE false"; Expect = 'denied' },
+            @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot update app_users.disabled'; Sql = 'UPDATE public.app_users SET disabled = false WHERE false'; Expect = 'denied' }
+        )
+    }
+    $checks += @(
         @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_users'); Name = 'cannot delete app_users'; Sql = 'DELETE FROM public.app_users WHERE false'; Expect = 'denied' },
         @{ RoleKey = 'admin'; Role = $AdminUser; Tables = @('app_users'); RequireRows = @('app_users'); Name = 'cannot change app_users.username (trigger, 23001)'
            Sql = "UPDATE public.app_users SET username = CASE WHEN username LIKE 'a%' THEN 'b' || substr(username, 2) ELSE 'a' || substr(username, 2) END WHERE id = (SELECT min(id) FROM public.app_users)"; Expect = 'state'; State = '23001' },
@@ -622,6 +644,23 @@ SELECT json_build_object(
         @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_login_throttle'); Name = 'throttle lifecycle: insert, update counters, delete (allowed, rolled back)'
            Sql = "INSERT INTO public.auth_login_throttle (username_key, failure_count, window_started_at) VALUES ('drill-user', 1, now());`nUPDATE public.auth_login_throttle SET failure_count = 2, window_started_at = now(), locked_until = now() + interval '1 minute' WHERE username_key = 'drill-user';`nDELETE FROM public.auth_login_throttle WHERE username_key = 'drill-user'"; Expect = 'line'; Line = '^DELETE 1$' },
         @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_login_throttle'); Name = 'cannot update auth_login_throttle.username_key'; Sql = "UPDATE public.auth_login_throttle SET username_key = 'x' WHERE false"; Expect = 'denied' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_user_oidc_identities'); Name = 'reads app_user_oidc_identities'; Sql = 'SELECT count(*) FROM public.app_user_oidc_identities'; Expect = 'line'; Rows = 'app_user_oidc_identities' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_user_oidc_identities'); Name = 'cannot insert app_user_oidc_identities'; Sql = "INSERT INTO public.app_user_oidc_identities (issuer, subject, user_id) SELECT 'https://idp.example', 'sub', 1 WHERE false"; Expect = 'denied' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_user_oidc_identities'); Name = 'cannot update app_user_oidc_identities'; Sql = 'UPDATE public.app_user_oidc_identities SET user_id = user_id WHERE false'; Expect = 'denied' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('app_user_oidc_identities'); Name = 'cannot delete app_user_oidc_identities'; Sql = 'DELETE FROM public.app_user_oidc_identities WHERE false'; Expect = 'denied' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_oidc_states'); Name = 'oidc state lifecycle: insert and delete (allowed, rolled back)'
+           Sql = "INSERT INTO public.auth_oidc_states (state_hash, binding_hash, nonce, code_verifier, expires_at) VALUES (decode(repeat('12', 32), 'hex'), decode(repeat('34', 32), 'hex'), repeat('n', 32), repeat('v', 64), now() + interval '5 minutes');`nDELETE FROM public.auth_oidc_states WHERE state_hash = decode(repeat('12', 32), 'hex')"; Expect = 'line'; Line = '^DELETE 1$' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_oidc_states'); Name = 'cannot update auth_oidc_states'; Sql = 'UPDATE public.auth_oidc_states SET expires_at = now() WHERE false'; Expect = 'denied' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_account_invites', 'app_users'); RequireRows = @('app_users'); Name = 'account invite lifecycle: insert, update allowed columns, delete (allowed, rolled back)'
+           Sql = "INSERT INTO public.auth_account_invites (id, token_hash, username, display_name, email, role, invited_by_user_id, expires_at) SELECT repeat('a', 32), decode(repeat('56', 32), 'hex'), 'drill.invite', 'Drill Invite', 'drill.invite@example.com', 'viewer', u.id, now() + interval '1 hour' FROM (SELECT id FROM public.app_users ORDER BY id LIMIT 1) u;`nUPDATE public.auth_account_invites SET revoked_at = now() WHERE id = repeat('a', 32);`nDELETE FROM public.auth_account_invites WHERE id = repeat('a', 32)"; Expect = 'line'; Line = '^DELETE 1$' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_account_invites'); Name = 'cannot update auth_account_invites.role'; Sql = "UPDATE public.auth_account_invites SET role = 'operator' WHERE false"; Expect = 'denied' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_account_invites'); Name = 'cannot update auth_account_invites.email'; Sql = "UPDATE public.auth_account_invites SET email = 'x@example.com' WHERE false"; Expect = 'denied' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_action_tokens', 'app_users'); RequireRows = @('app_users'); Name = 'action token lifecycle: insert and delete (allowed, rolled back)'
+           Sql = "INSERT INTO public.auth_action_tokens (token_hash, purpose, user_id, target_email, user_password_changed_at, expires_at) SELECT decode(repeat('78', 32), 'hex'), 'password_reset', u.id, NULL, u.password_changed_at, now() + interval '15 minutes' FROM (SELECT id, password_changed_at FROM public.app_users ORDER BY id LIMIT 1) u;`nDELETE FROM public.auth_action_tokens WHERE token_hash = decode(repeat('78', 32), 'hex')"; Expect = 'line'; Line = '^DELETE 1$' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_action_tokens'); Name = 'cannot update auth_action_tokens'; Sql = 'UPDATE public.auth_action_tokens SET expires_at = now() WHERE false'; Expect = 'denied' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_action_throttle'); Name = 'action throttle lifecycle: insert, update counters, delete (allowed, rolled back)'
+           Sql = "INSERT INTO public.auth_action_throttle (scope, throttle_key, attempt_count, window_started_at) VALUES ('password_change', 'u:1', 1, now());`nUPDATE public.auth_action_throttle SET attempt_count = 2, window_started_at = now(), locked_until = now() + interval '1 minute' WHERE scope = 'password_change' AND throttle_key = 'u:1';`nDELETE FROM public.auth_action_throttle WHERE scope = 'password_change' AND throttle_key = 'u:1'"; Expect = 'line'; Line = '^DELETE 1$' },
+        @{ RoleKey = 'app'; Role = $AppUser; Tables = @('auth_action_throttle'); Name = 'cannot update auth_action_throttle.scope'; Sql = "UPDATE public.auth_action_throttle SET scope = 'invite_accept' WHERE false"; Expect = 'denied' },
         @{ RoleKey = 'app'; Role = $AppUser; Tables = @('stock_movements'); Columns = @('stock_movements.actor_user_id'); Name = 'cannot insert movement without actor (23514)'
            Sql = "INSERT INTO public.stock_movements (id, item_id, change, reason) OVERRIDING SYSTEM VALUE VALUES (-1, -1, 1, 'drill actorless')"; Expect = 'state'; State = '23514' },
         @{ RoleKey = 'app'; Role = $AppUser; Tables = @('stock_movements'); Columns = @('stock_movements.actor_user_id'); Name = 'cannot insert actor_user_id without actor_username (23514)'
@@ -638,8 +677,13 @@ SELECT json_build_object(
         @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'items'); Name = 'cannot read public.items'; Sql = 'SELECT count(*) FROM public.items'; Expect = 'denied' },
         @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'stock_movements'); Name = 'cannot read public.stock_movements'; Sql = 'SELECT count(*) FROM public.stock_movements'; Expect = 'denied' },
         @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'app_users'); Name = 'cannot read public.app_users'; Sql = 'SELECT count(*) FROM public.app_users'; Expect = 'denied' },
+        @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'app_user_oidc_identities'); Name = 'cannot read public.app_user_oidc_identities'; Sql = 'SELECT count(*) FROM public.app_user_oidc_identities'; Expect = 'denied' },
         @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'auth_sessions'); Name = 'cannot read public.auth_sessions'; Sql = 'SELECT count(*) FROM public.auth_sessions'; Expect = 'denied' },
         @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'auth_login_throttle'); Name = 'cannot read public.auth_login_throttle'; Sql = 'SELECT count(*) FROM public.auth_login_throttle'; Expect = 'denied' },
+        @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'auth_oidc_states'); Name = 'cannot read public.auth_oidc_states'; Sql = 'SELECT count(*) FROM public.auth_oidc_states'; Expect = 'denied' },
+        @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'auth_account_invites'); Name = 'cannot read public.auth_account_invites'; Sql = 'SELECT count(*) FROM public.auth_account_invites'; Expect = 'denied' },
+        @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'auth_action_tokens'); Name = 'cannot read public.auth_action_tokens'; Sql = 'SELECT count(*) FROM public.auth_action_tokens'; Expect = 'denied' },
+        @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'auth_action_throttle'); Name = 'cannot read public.auth_action_throttle'; Sql = 'SELECT count(*) FROM public.auth_action_throttle'; Expect = 'denied' },
         @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'schema_migrations'); Name = 'cannot read public.schema_migrations'; Sql = 'SELECT count(*) FROM public.schema_migrations'; Expect = 'denied' },
         @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock', 'items'); Name = 'cannot insert into public.items'; Sql = "INSERT INTO public.items (sku, name, unit_cost) SELECT 'DRILL', 'Drill', 0 WHERE false"; Expect = 'denied' },
         @{ RoleKey = 'analytics'; Role = $AnalyticsRole; Tables = @('analytics.item_stock'); Name = 'cannot update through analytics.item_stock'; Sql = "UPDATE analytics.item_stock SET name = 'x' WHERE false"; Expect = 'denied' },

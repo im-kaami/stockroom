@@ -9,19 +9,26 @@ from decimal import Decimal
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from access_sync import AccessSyncWorker
+from accounts import AccountService
 from analytics import build_router as build_analytics_router
 from auth import AuthService, AuthUser
 from exchange import get_rates
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from mailer import MailService
+from oidc import OidcService
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from session_revocation import SessionRevocationService
 
 logger = logging.getLogger("uvicorn.error")
 
 # Lowest database/migrations version this code needs; see scripts/Update-Database.ps1.
-# 4 = inventory baseline (1), authentication and movement actors (2), analytics views (3),
-# session password revision (4: auth_sessions.user_password_changed_at, which sign-in writes and lookup compares).
-REQUIRED_SCHEMA_VERSION = 4
+# 7 = inventory baseline (1), authentication and movement actors (2), analytics views (3),
+# session password revision (4), optional OIDC identity mapping and ephemeral state (5),
+# account lifecycle (verified email, can_manage_accounts, invites, action tokens/throttle) (6),
+# automatic org access sync state and dirty-tracking triggers (7).
+REQUIRED_SCHEMA_VERSION = 7
 
 
 def connect():
@@ -37,6 +44,12 @@ def connect():
 
 
 auth_service = AuthService(connect)
+revocation_service = SessionRevocationService(auth_service)
+auth_service.set_revocation_service(revocation_service)
+oidc_service = OidcService(connect, auth_service)
+mail_service = MailService(auth_service)
+access_sync_worker = AccessSyncWorker(connect, auth_service)
+account_service = AccountService(connect, auth_service, mail_service, revocation_service, access_sync_worker)
 # Role gates. Every inventory GET needs a signed-in viewer (or operator); every write needs an operator.
 viewer = Depends(auth_service.require_viewer)
 operator = Depends(auth_service.require_operator)
@@ -44,14 +57,23 @@ operator = Depends(auth_service.require_operator)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Refuse to start on bad auth settings (cookie/origin mix, timeouts) instead of failing per request.
+    # Refuse to start on bad auth/revocation/OIDC/mail/access-sync settings instead of failing per request.
     auth_service.start()
-    yield
+    revocation_service.start()
+    oidc_service.start()
+    mail_service.start()
+    access_sync_worker.start()
+    try:
+        yield
+    finally:
+        access_sync_worker.stop()
 
 
 # The interactive docs and OpenAPI schema are anonymous pages, so they are switched off.
 app = FastAPI(title="Inventory learning API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(auth_service.router)
+app.include_router(oidc_service.router)
+app.include_router(account_service.router)
 app.include_router(build_analytics_router(auth_service.require_viewer))
 
 
@@ -921,11 +943,20 @@ def ready():
                     return not_ready("schema_outdated")
                 cursor.execute("SELECT id FROM public.items LIMIT 1")
                 cursor.execute("SELECT id, actor_user_id, actor_username FROM public.stock_movements LIMIT 1")
-                cursor.execute("SELECT id, username, role, password_hash, disabled, password_changed_at FROM public.app_users LIMIT 1")
-                cursor.execute("SELECT token_hash, user_id, csrf_token, last_seen_at, expires_at FROM public.auth_sessions LIMIT 1")
+                cursor.execute(
+                    """SELECT id, username, role, password_hash, disabled, password_changed_at,
+                              can_manage_accounts, email, email_verified_at, invited_by_user_id
+                    FROM public.app_users LIMIT 1"""
+                )
+                cursor.execute("SELECT token_hash, user_id, csrf_token, last_seen_at, expires_at, user_password_changed_at FROM public.auth_sessions LIMIT 1")
                 cursor.execute("SELECT username_key, failure_count, window_started_at, locked_until FROM public.auth_login_throttle LIMIT 1")
-                # Reading is not enough: sign-in writes sessions and throttle rows, and every movement
-                # insert names the actor columns. Check those privileges as the application account.
+                cursor.execute("SELECT issuer, subject, user_id FROM public.app_user_oidc_identities LIMIT 1")
+                cursor.execute("SELECT state_hash, binding_hash, nonce, code_verifier, expires_at FROM public.auth_oidc_states LIMIT 1")
+                cursor.execute("SELECT id, token_hash, username, display_name, email, role, invited_by_user_id, expires_at, accepted_at, accepted_user_id, revoked_at FROM public.auth_account_invites LIMIT 1")
+                cursor.execute("SELECT token_hash, purpose, user_id, target_email, user_password_changed_at, expires_at FROM public.auth_action_tokens LIMIT 1")
+                cursor.execute("SELECT scope, throttle_key, attempt_count, window_started_at, locked_until FROM public.auth_action_throttle LIMIT 1")
+                cursor.execute("SELECT id, dirty, dirty_version, last_allocated_generation, last_synced_generation, last_synced_dirty_version, last_synced_at, last_error, updated_at FROM public.org_access_sync_state LIMIT 1")
+                # Reading is not enough: verify all required write/sequence privileges as the application account.
                 cursor.execute(
                     """SELECT has_table_privilege(current_user, 'public.auth_sessions', 'INSERT')
                         AND has_table_privilege(current_user, 'public.auth_sessions', 'DELETE')
@@ -935,8 +966,41 @@ def ready():
                         AND has_column_privilege(current_user, 'public.auth_login_throttle', 'failure_count', 'UPDATE')
                         AND has_column_privilege(current_user, 'public.auth_login_throttle', 'window_started_at', 'UPDATE')
                         AND has_column_privilege(current_user, 'public.auth_login_throttle', 'locked_until', 'UPDATE')
+                        AND has_table_privilege(current_user, 'public.app_user_oidc_identities', 'SELECT')
+                        AND has_table_privilege(current_user, 'public.auth_oidc_states', 'INSERT')
+                        AND has_table_privilege(current_user, 'public.auth_oidc_states', 'DELETE')
                         AND has_column_privilege(current_user, 'public.stock_movements', 'actor_user_id', 'INSERT')
                         AND has_column_privilege(current_user, 'public.stock_movements', 'actor_username', 'INSERT')
+                        AND has_column_privilege(current_user, 'public.app_users', 'username', 'INSERT')
+                        AND has_column_privilege(current_user, 'public.app_users', 'display_name', 'INSERT')
+                        AND has_column_privilege(current_user, 'public.app_users', 'role', 'INSERT')
+                        AND has_column_privilege(current_user, 'public.app_users', 'password_hash', 'INSERT')
+                        AND has_column_privilege(current_user, 'public.app_users', 'email', 'INSERT')
+                        AND has_column_privilege(current_user, 'public.app_users', 'email_verified_at', 'INSERT')
+                        AND has_column_privilege(current_user, 'public.app_users', 'invited_by_user_id', 'INSERT')
+                        AND has_column_privilege(current_user, 'public.app_users', 'role', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.app_users', 'password_hash', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.app_users', 'disabled', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.app_users', 'password_changed_at', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.app_users', 'email', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.app_users', 'email_verified_at', 'UPDATE')
+                        AND has_sequence_privilege(current_user, 'public.app_users_id_seq', 'USAGE')
+                        AND has_table_privilege(current_user, 'public.auth_account_invites', 'INSERT')
+                        AND has_table_privilege(current_user, 'public.auth_account_invites', 'DELETE')
+                        AND has_column_privilege(current_user, 'public.auth_account_invites', 'token_hash', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.auth_account_invites', 'expires_at', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.auth_account_invites', 'accepted_at', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.auth_account_invites', 'accepted_user_id', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.auth_account_invites', 'revoked_at', 'UPDATE')
+                        AND has_table_privilege(current_user, 'public.auth_action_tokens', 'INSERT')
+                        AND has_table_privilege(current_user, 'public.auth_action_tokens', 'DELETE')
+                        AND has_table_privilege(current_user, 'public.auth_action_throttle', 'INSERT')
+                        AND has_table_privilege(current_user, 'public.auth_action_throttle', 'DELETE')
+                        AND has_column_privilege(current_user, 'public.auth_action_throttle', 'attempt_count', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.auth_action_throttle', 'window_started_at', 'UPDATE')
+                        AND has_column_privilege(current_user, 'public.auth_action_throttle', 'locked_until', 'UPDATE')
+                        AND has_table_privilege(current_user, 'public.org_access_sync_state', 'SELECT')
+                        AND has_table_privilege(current_user, 'public.org_access_sync_state', 'UPDATE')
                         AS allowed"""
                 )
                 if not cursor.fetchone()["allowed"]:

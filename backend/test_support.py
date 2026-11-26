@@ -40,13 +40,20 @@ from urllib.request import Request, urlopen
 
 REFUSED_EXIT_CODE = 3
 FORBIDDEN_PORTS = {3100, 8100}
-ALLOWED_HOSTS = {"backend", "frontend", "127.0.0.1", "localhost"}
+ALLOWED_HOSTS = {"backend", "frontend", "mail", "127.0.0.1", "localhost"}
 PROJECT_PATTERN = re.compile(r"\Ainventory-test-[0-9a-f]{10}\Z")
 
 # The one Origin the test backend accepts. Every unsafe request of a verifier carries it.
 AUTH_ORIGIN = "http://127.0.0.1:3190"
 # Environment prefix of each disposable account: TEST_OPERATOR_USERNAME, TEST_OPERATOR_PASSWORD, ...
-ACCOUNT_ROLES = {"operator": "TEST_OPERATOR", "operator2": "TEST_OPERATOR2", "viewer": "TEST_VIEWER", "lockout": "TEST_LOCKOUT"}
+ACCOUNT_ROLES = {
+    "operator": "TEST_OPERATOR",
+    "operator2": "TEST_OPERATOR2",
+    "viewer": "TEST_VIEWER",
+    "lockout": "TEST_LOCKOUT",
+    "admin": "TEST_ADMIN",
+    "admin2": "TEST_ADMIN2",
+}
 USERNAME_PATTERN = re.compile(r"\A[a-z0-9._-]{3,64}\Z")
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 DEFAULT = object()  # "use the client's normal value" for Client.request(origin=..., csrf=...)
@@ -139,6 +146,7 @@ def begin(name, urls=(), roles=()):
         project=project,
         api=resolved.get("TEST_API_BASE_URL"),
         proxy=resolved.get("TEST_PROXY_BASE_URL"),
+        mail=resolved.get("TEST_MAIL_API_URL"),
         origin=AUTH_ORIGIN,
         run_id=uuid.uuid4().hex[:10].upper(),
     )
@@ -286,11 +294,24 @@ def auth_user(role):
     username, _ = account_credentials(role)
     with connect() as connection:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT id, username, display_name, role FROM public.app_users WHERE username = %s", (username,))
+            cursor.execute(
+                """SELECT id, username, display_name, role, can_manage_accounts, email, email_verified_at
+                   FROM public.app_users WHERE username = %s""",
+                (username,),
+            )
             row = cursor.fetchone()
     if row is None:
         raise AssertionError(f"the {role} account does not exist in the test database")
-    return AuthUser(row["id"], row["username"], row["display_name"], row["role"], "in-process-verifier-no-csrf")
+    return AuthUser(
+        row["id"],
+        row["username"],
+        row["display_name"],
+        row["role"],
+        "in-process-verifier-no-csrf",
+        can_manage_accounts=bool(row["can_manage_accounts"]),
+        email=row["email"],
+        email_verified=bool(row["email"] and row["email_verified_at"] is not None),
+    )
 
 
 def finish(name, *lines):

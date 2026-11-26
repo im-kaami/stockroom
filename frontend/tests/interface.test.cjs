@@ -157,11 +157,16 @@ async function signedInClient(origin, account, expectedRole) {
 // ---- The page under test ------------------------------------------------------------------------------
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 const script = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
-function loadPage(pageFetch) {
+function loadPage(pageFetch, options = {}) {
   const { document, window } = parseHTML(html);
   const $ = id => document.getElementById(id);
   // LinkeDOM supplies the DOM, not a browser's form implementation.
-  // Supply form serialization/reset and select.value without stubbing application logic.
+  // Supply form serialization/reset, tabIndex reflection, and select.value without stubbing application logic.
+  Object.defineProperty(window.Element.prototype, 'tabIndex', {
+    get() { const val = this.getAttribute('tabindex'); return val == null ? -1 : Number(val); },
+    set(val) { this.setAttribute('tabindex', String(val)); },
+    configurable: true
+  });
   for (const select of document.querySelectorAll('select')) {
     Object.defineProperty(select, 'value', {
       get() { return this.querySelector('option[selected]')?.getAttribute('value') || this.querySelector('option').getAttribute('value'); },
@@ -180,7 +185,10 @@ function loadPage(pageFetch) {
     constructor(form) { this.form = form; }
     get(name) { return this.form.elements.namedItem(name).value; }
   }
-  const context = vm.createContext({ document, FormData: FormValues, URLSearchParams, URL, setTimeout, clearTimeout, console, fetch: pageFetch });
+  const globals = { document, FormData: FormValues, URLSearchParams, URL, setTimeout, clearTimeout, console, fetch: pageFetch };
+  if (options.location) globals.location = options.location;
+  if (options.history) globals.history = options.history;
+  const context = vm.createContext(globals);
   vm.runInContext(script, context);
   const click = element => element.dispatchEvent(new window.Event('click', { bubbles: true }));
   const submit = form => form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
@@ -200,19 +208,38 @@ function loadPage(pageFetch) {
 // ---- Stubbed service ----------------------------------------------------------------------------------
 const json = (status, body, headers = {}) => new Response(status === 204 ? null : JSON.stringify(body),
   { status, headers: { 'Content-Type': 'application/json', ...headers } });
-const OPERATOR = { id: 1, username: 'stub.operator', display_name: 'Olive Operator', role: 'operator' };
-const VIEWER = { id: 2, username: 'stub.viewer', display_name: 'Victor Viewer', role: 'viewer' };
+const OPERATOR = { id: 1, username: 'stub.operator', display_name: 'Olive Operator', role: 'operator', can_manage_accounts: false, email: null, email_verified: false };
+const VIEWER = { id: 2, username: 'stub.viewer', display_name: 'Victor Viewer', role: 'viewer', can_manage_accounts: false, email: null, email_verified: false };
+const ADMIN = { id: 3, username: 'stub.admin', display_name: 'Ada Admin', role: 'operator', can_manage_accounts: true, email: 'admin@example.com', email_verified: true };
 const STUB_PASSWORD = 'stub-password-value';
 const STUB_ITEM = { id: 7, sku: 'STUB-1', name: 'Stub item', quantity: 4, minimum_stock: 2, unit_cost: '3.00', cost_currency: 'USD', fx_snapshot: null, archived: false, created_at: '2026-01-01T00:00:00Z' };
 const STUB_MOVEMENTS = [
   { id: 2, item_id: 7, change: 2, reason: 'Delivery by a person', created_at: '2026-02-01T10:00:00Z', actor: { id: 1, username: 'stub.operator' } },
-  { id: 1, item_id: 7, change: 4, reason: 'Opening stock', created_at: '2026-01-01T10:00:00Z', actor: null }
+  { id: 1, item_id: 7, change: 4, reason: 'Opening stock', created_at: '2026-01-01T00:00:00Z', actor: null }
 ];
-function stubbedPage() {
-  const state = { user: null, csrf: null, override: null, calls: [] };
-  const accounts = { [OPERATOR.username]: OPERATOR, [VIEWER.username]: VIEWER };
+function stubbedPage(options = {}) {
+  const state = {
+    user: options.user !== undefined ? options.user : null,
+    csrf: options.user ? 'csrf-for-' + options.user.username : null,
+    override: options.override || null,
+    calls: [],
+    oidc: options.oidc || { enabled: false },
+    authConfig: options.authConfig || { mail_enabled: false, password_reset_enabled: false }
+  };
+  const accounts = { [OPERATOR.username]: OPERATOR, [VIEWER.username]: VIEWER, [ADMIN.username]: ADMIN };
   const handle = call => {
     const { url, method } = call;
+    if (url === '/api/auth/oidc/config' && method === 'GET') {
+      return json(200, state.oidc);
+    }
+    if (url === '/api/auth/config' && method === 'GET') {
+      return json(200, state.authConfig);
+    }
+    if (url.startsWith('/api/auth/invites/') || url.startsWith('/api/auth/password-reset/') || url.startsWith('/api/auth/email/')) {
+      const overridden = state.override?.(call);
+      if (overridden) return overridden;
+      return json(404, { detail: 'Not found' });
+    }
     if (url === '/api/session') {
       if (method === 'GET') return state.user ? json(200, { user: state.user, csrf_token: state.csrf }) : json(401, { detail: 'Sign in required' });
       if (method === 'POST') {
@@ -229,6 +256,17 @@ function stubbedPage() {
     }
     if (!state.user) return json(401, { detail: 'Sign in required' });
     if (method !== 'GET' && call.headers['X-CSRF-Token'] !== state.csrf) return json(403, { detail: 'Missing or invalid CSRF token' });
+    if (url.startsWith('/api/account/')) {
+      const overridden = state.override?.(call);
+      if (overridden) return overridden;
+      return json(404, { detail: 'Not found' });
+    }
+    if (url.startsWith('/api/admin/')) {
+      if (!state.user.can_manage_accounts) return json(403, { detail: 'This action needs account management permission' });
+      const overridden = state.override?.(call);
+      if (overridden) return overridden;
+      return json(404, { detail: 'Not found' });
+    }
     if (method !== 'GET' && state.user.role !== 'operator') return json(403, { detail: 'This action needs the operator role' });
     const overridden = state.override?.(call);
     if (overridden) return overridden;
@@ -280,7 +318,7 @@ function stubbedPage() {
       body: init.body ? JSON.parse(init.body) : undefined };
     state.calls.push(call);
     return handle(call);
-  });
+  }, options);
   const signedIn = async account => {
     await until(() => !page.$('signin-panel').hidden, 'sign-in screen');
     page.signIn(account.username, STUB_PASSWORD);
@@ -389,6 +427,53 @@ test('stubbed service: session check, sign-in errors, CSRF header and sign-out',
   assert.equal($('item-workspace').hidden, true);
   assert.equal($('created-actions').hidden, true);
   assert.equal($('panel-add').hidden, true);
+});
+
+test('stubbed service: optional OIDC button is hidden by default, shown when enabled, and maps auth_error safely', async () => {
+  // 1. Disabled by default: OIDC section stays hidden.
+  const off = stubbedPage();
+  await until(() => !off.$('signin-panel').hidden && off.state.calls.some(c => c.url === '/api/auth/oidc/config'), 'sign-in with OIDC disabled');
+  assert.equal(off.$('oidc-signin-section').hidden, true, 'OIDC button stays hidden when disabled');
+
+  // 2. Enabled with valid start_url: button renders provider label and preserves password sign-in.
+  const on = stubbedPage({
+    oidc: { enabled: true, provider_name: 'Acme SSO', start_url: '/api/auth/oidc/start' }
+  });
+  await until(() => !on.$('oidc-signin-section').hidden, 'OIDC button revealed when enabled');
+  assert.equal(on.$('oidc-signin').textContent, 'Continue with Acme SSO');
+  assert.equal(on.$('oidc-signin').getAttribute('href'), '/api/auth/oidc/start');
+  assert.equal(on.$('signin-form').hidden, false, 'password sign-in remains visible alongside OIDC');
+  await on.signedIn(VIEWER);
+  assert.equal(on.$('signin-panel').hidden, true);
+  assert.equal(on.$('app-content').hidden, false, 'password sign-in continues to work when OIDC is enabled');
+
+  // 3. Untrusted start_url from config is rejected and stays hidden.
+  const badUrl = stubbedPage({
+    oidc: { enabled: true, provider_name: 'Evil', start_url: 'https://evil.example/start' }
+  });
+  await until(() => !badUrl.$('signin-panel').hidden && badUrl.state.calls.some(c => c.url === '/api/auth/oidc/config'), 'OIDC config fetched');
+  await pause(30);
+  assert.equal(badUrl.$('oidc-signin-section').hidden, true, 'non-canonical start_url is ignored');
+
+  // 4. auth_error query parameter shows mapped error and strips auth_error from the URL.
+  const replaced = [];
+  const errPage = stubbedPage({
+    location: { pathname: '/', search: '?auth_error=oidc_account_unavailable&keep=1', hash: '#top' },
+    history: { replaceState: (_s, _t, url) => replaced.push(url) }
+  });
+  await until(() => !errPage.$('signin-panel').hidden, 'sign-in with auth_error');
+  assert.match(errPage.$('signin-message').textContent, /not linked to an active Stockroom account/i);
+  assert.ok(errPage.$('signin-message').classList.contains('error'));
+  assert.deepEqual(replaced, ['/?keep=1#top'], 'auth_error is cleaned from URL while preserving other params');
+
+  // 5. Unknown/untrusted auth_error never reflects query text into the DOM.
+  const unknownErr = stubbedPage({
+    location: { pathname: '/', search: '?auth_error=%3Cscript%3Ealert(1)%3C/script%3E', hash: '' },
+    history: { replaceState: () => {} }
+  });
+  await until(() => !unknownErr.$('signin-panel').hidden, 'sign-in with unknown auth_error');
+  assert.match(unknownErr.$('signin-message').textContent, /could not be completed/i);
+  assert.ok(!unknownErr.$('signin-message').textContent.includes('script'));
 });
 
 test('stubbed service: viewer sees a read-only interface and movement actors', async () => {
@@ -810,7 +895,7 @@ test('stubbed service: fixed reports run on demand in Stockroom and checks refre
   assert.equal($('panel-reports').querySelector('h1').textContent.trim(), 'Reports & Analytics');
   assert.match($('reports-status-summary').textContent, /^Checks passed/);
   const pageLink = $('reports-open-insightforge');
-  assert.equal(pageLink.getAttribute('href'), 'http://127.0.0.1:3200/');
+  assert.equal(pageLink.getAttribute('href'), 'https://insights.mihbuild.tech/api/auth/oidc/start');
   assert.equal(pageLink.getAttribute('rel'), 'noopener noreferrer');
   assert.equal(pageLink.getAttribute('target'), '_blank');
   assert.deepEqual([...$('reports-catalog').children].map(row => row.dataset.reportId), [low, week, yesterday]);
@@ -849,6 +934,648 @@ test('stubbed service: fixed reports run on demand in Stockroom and checks refre
   assert.equal(result(low).hidden, true);
   assert.equal(result(week).hidden, true);
 });
+
+test('stubbed service: forgot password follows /api/auth/config and submits generic reset requests', async () => {
+  const off = stubbedPage();
+  await until(() => !off.$('signin-panel').hidden && off.state.calls.some(c => c.url === '/api/auth/config'), 'sign-in with mail disabled');
+  assert.equal(off.$('forgot-password-toggle').hidden, true, 'forgot password link stays hidden when mail is disabled');
+
+  const on = stubbedPage({
+    authConfig: { mail_enabled: true, password_reset_enabled: true },
+    override: call => {
+      if (call.url === '/api/auth/password-reset/request' && call.method === 'POST') {
+        return json(202, { detail: 'If an active account with that verified email exists, a password reset link has been sent.' });
+      }
+      return null;
+    }
+  });
+  await until(() => !on.$('forgot-password-toggle').hidden, 'forgot password link revealed');
+  on.click(on.$('forgot-password-toggle'));
+  assert.equal(on.$('signin-form').hidden, true);
+  assert.equal(on.$('forgot-password-form').hidden, false);
+  on.$('forgot-email').value = 'someone@example.com';
+  on.submit(on.$('forgot-password-form'));
+  await until(() => /If an active account/.test(on.$('forgot-message').textContent), 'generic forgot password response');
+  const req = on.state.calls.find(c => c.url === '/api/auth/password-reset/request');
+  assert.equal(req.method, 'POST');
+  assert.deepEqual(req.body, { email: 'someone@example.com' });
+  on.click(on.$('forgot-cancel'));
+  assert.equal(on.$('forgot-password-form').hidden, true);
+  assert.equal(on.$('signin-form').hidden, false);
+});
+
+test('stubbed service: fragment token links are scrubbed from URL immediately and require explicit submission', async () => {
+  // 1. Invite accept flow: scrubs hash, inspects via POST, accepts via POST, enters app.
+  const inviteReplaced = [];
+  const invitedUser = { id: 9, username: 'new.hire', display_name: 'Nadia New', role: 'viewer', can_manage_accounts: false, email: 'nadia@example.com', email_verified: true };
+  let inviteAccepted = false;
+  const inv = stubbedPage({
+    location: { pathname: '/', search: '', hash: '#accept-invite?token=inv-secret-token' },
+    history: { replaceState: (_s, _t, url) => inviteReplaced.push(url) },
+    override: call => {
+      if (call.url === '/api/auth/invites/inspect' && call.method === 'POST') {
+        assert.deepEqual(call.body, { token: 'inv-secret-token' });
+        return json(200, { username: 'new.hire', display_name: 'Nadia New', email: 'nadia@example.com', role: 'viewer' });
+      }
+      if (call.url === '/api/auth/invites/accept' && call.method === 'POST') {
+        assert.deepEqual(call.body, { token: 'inv-secret-token', password: 'StrongPassword123!' });
+        inviteAccepted = true;
+        inv.state.user = invitedUser;
+        inv.state.csrf = 'csrf-for-new.hire';
+        return json(201, { user: invitedUser, csrf_token: 'csrf-for-new.hire' });
+      }
+      return null;
+    }
+  });
+  await until(() => !inv.$('invite-panel').hidden && !inv.$('invite-form').hidden, 'invite form ready');
+  assert.deepEqual(inviteReplaced, ['/'], 'invite token fragment is scrubbed from URL immediately');
+  assert.match(inv.$('invite-summary').textContent, /Nadia New/);
+  assert.match(inv.$('invite-summary').textContent, /@new\.hire/);
+  assert.equal(inviteAccepted, false, 'inspect alone does not activate account');
+  inv.$('invite-password').value = 'StrongPassword123!';
+  inv.$('invite-confirm').value = 'StrongPassword123!';
+  inv.submit(inv.$('invite-form'));
+  await until(() => !inv.$('app-content').hidden && inv.inventoryLoaded(), 'entered app after accepting invite');
+  assert.equal(inv.$('session-username').textContent, '@new.hire');
+  assert.equal(inv.$('session-email').textContent, 'nadia@example.com');
+
+  // 2. Email verification flow: scrubs hash, NEVER auto-POSTs on load, submits only on button click.
+  const verifyReplaced = [];
+  const ver = stubbedPage({
+    location: { pathname: '/', search: '', hash: '#verify-email?token=verify-secret-token' },
+    history: { replaceState: (_s, _t, url) => verifyReplaced.push(url) },
+    override: call => {
+      if (call.url === '/api/auth/email/verify' && call.method === 'POST') {
+        assert.deepEqual(call.body, { token: 'verify-secret-token' });
+        return json(200, { email: 'victor@example.com', email_verified: true });
+      }
+      return null;
+    }
+  });
+  await until(() => !ver.$('verify-email-panel').hidden, 'verify-email panel shown');
+  assert.deepEqual(verifyReplaced, ['/'], 'verify token fragment is scrubbed immediately');
+  await pause(30);
+  assert.equal(ver.state.calls.filter(c => c.url === '/api/auth/email/verify').length, 0, 'mail scanners loading page must not consume verification token');
+  ver.click(ver.$('verify-email-confirm'));
+  await until(() => /victor@example\.com/.test(ver.$('verify-email-message').textContent), 'email verified after explicit click');
+  assert.equal(ver.state.calls.filter(c => c.url === '/api/auth/email/verify').length, 1);
+
+  // 3. Password reset flow: scrubs hash, submits new password via POST, returns to sign-in without auto-login.
+  const resetReplaced = [];
+  const rst = stubbedPage({
+    location: { pathname: '/', search: '', hash: '#reset-password?token=reset-secret-token' },
+    history: { replaceState: (_s, _t, url) => resetReplaced.push(url) },
+    override: call => {
+      if (call.url === '/api/auth/password-reset/confirm' && call.method === 'POST') {
+        assert.deepEqual(call.body, { token: 'reset-secret-token', new_password: 'NewResetPassword123!' });
+        return json(200, { detail: 'Password has been reset. Please sign in with your new password.' });
+      }
+      return null;
+    }
+  });
+  await until(() => !rst.$('reset-panel').hidden, 'reset panel shown');
+  assert.deepEqual(resetReplaced, ['/'], 'reset token fragment is scrubbed immediately');
+  rst.$('reset-password').value = 'NewResetPassword123!';
+  rst.$('reset-confirm').value = 'NewResetPassword123!';
+  rst.submit(rst.$('reset-form'));
+  await until(() => !rst.$('signin-panel').hidden, 'returned to sign-in after password reset');
+  assert.match(rst.$('signin-message').textContent, /Password has been reset/);
+  assert.equal(rst.$('app-content').hidden, true, 'password reset never auto-signs in');
+});
+
+test('stubbed service: signed-in viewer can access Account Settings, request email verification, and rotate CSRF on password change', async () => {
+  const p = stubbedPage({
+    authConfig: { mail_enabled: true, password_reset_enabled: true },
+    override: call => {
+      if (call.url === '/api/account/email/verification-request' && call.method === 'POST') {
+        return json(202, { detail: 'If this email address is eligible, a verification link has been sent.' });
+      }
+      if (call.url === '/api/account/password' && call.method === 'POST') {
+        p.state.csrf = 'rotated-csrf-after-password-change';
+        return json(200, { user: p.state.user, csrf_token: p.state.csrf });
+      }
+      return null;
+    }
+  }), { $ } = p;
+  await p.signedIn(VIEWER);
+  assert.equal($('tab-accounts').hidden, true, 'viewer without can_manage_accounts does not see Accounts tab');
+
+  p.click($('account-menu-button'));
+  p.click($('open-account-settings'));
+  assert.equal($('panel-account').hidden, false);
+  await until(() => !$('account-email-form').hidden, 'email verification form enabled when mail is configured');
+
+  $('account-email-input').value = 'victor@example.com';
+  p.submit($('account-email-form'));
+  await until(() => /verification link has been sent/.test($('account-email-message').textContent), 'verification email requested');
+  const emailReq = p.state.calls.find(c => c.url === '/api/account/email/verification-request');
+  assert.equal(emailReq.headers['X-CSRF-Token'], 'csrf-for-stub.viewer');
+
+  $('current-password').value = STUB_PASSWORD;
+  $('new-password').value = 'NewViewerPassword123!';
+  $('confirm-new-password').value = 'NewViewerPassword123!';
+  p.submit($('change-password-form'));
+  await until(() => /Password updated/.test($('change-password-message').textContent), 'password changed');
+  const pwdReq = p.state.calls.find(c => c.url === '/api/account/password');
+  assert.equal(pwdReq.headers['X-CSRF-Token'], 'csrf-for-stub.viewer');
+  assert.deepEqual(pwdReq.body, { current_password: STUB_PASSWORD, new_password: 'NewViewerPassword123!' });
+
+  // Sign-out must now use the rotated CSRF token returned by POST /api/account/password.
+  p.click($('account-menu-button'));
+  p.click($('logout'));
+  await until(() => !$('signin-panel').hidden, 'signed out with rotated CSRF token');
+  const logout = p.state.calls.find(c => c.method === 'DELETE' && c.url === '/api/session');
+  assert.equal(logout.headers['X-CSRF-Token'], 'rotated-csrf-after-password-change');
+});
+
+test('stubbed service: account admin sees Accounts tab, creates invites, and respects manageable boundaries', async () => {
+  const peerAdmin = { id: 4, username: 'peer.admin', display_name: 'Pat Peer', email: 'peer@example.com', email_verified: true, role: 'operator', can_manage_accounts: true, disabled: false, locked: false, active_sessions: 1, oidc_linked_count: 0, invited_by_username: null, manageable: false };
+  const managedUser = { id: 2, username: 'stub.viewer', display_name: 'Victor Viewer', email: 'victor@example.com', email_verified: true, role: 'viewer', can_manage_accounts: false, disabled: false, locked: true, active_sessions: 2, oidc_linked_count: 1, invited_by_username: 'stub.admin', manageable: true };
+  const selfAdmin = { id: 3, username: 'stub.admin', display_name: 'Ada Admin', email: 'admin@example.com', email_verified: true, role: 'operator', can_manage_accounts: true, disabled: false, locked: false, active_sessions: 1, oidc_linked_count: 0, invited_by_username: null, manageable: false };
+  const invites = [];
+  const p = stubbedPage({
+    authConfig: { mail_enabled: true, password_reset_enabled: true },
+    override: call => {
+      if (call.url === '/api/admin/accounts' && call.method === 'GET') {
+        return json(200, { mail_enabled: true, accounts: [selfAdmin, peerAdmin, managedUser], invites });
+      }
+      if (call.url === '/api/admin/invites' && call.method === 'POST') {
+        const created = { id: 101, ...call.body, invited_by_username: 'stub.admin', expired: false };
+        invites.push(created);
+        return json(201, created);
+      }
+      if (call.url === '/api/admin/accounts/2/revoke-sessions' && call.method === 'POST') {
+        managedUser.active_sessions = 0;
+        return json(200, { revoked_sessions: 2 });
+      }
+      return null;
+    }
+  }), { $, document } = p;
+
+  await p.signedIn(ADMIN);
+  const tabs = [...document.querySelectorAll('[role="tablist"][aria-label="Main navigation"] [role="tab"]')].filter(tab => !tab.hidden).map(tab => tab.textContent.trim());
+  assert.deepEqual(tabs, ['Inventory', 'Reports & Analytics', 'Accounts']);
+
+  p.click($('tab-accounts'));
+  await until(() => $('admin-accounts-body').children.length === 3, 'admin accounts table loaded');
+  const rows = [...$('admin-accounts-body').children];
+  assert.match(rows[0].textContent, /Current account/, 'self account is not browser-manageable');
+  assert.match(rows[1].textContent, /Managed via CLI only/, 'peer account admin is CLI-only');
+  assert.equal(rows[0].querySelectorAll('button').length, 0);
+  assert.equal(rows[1].querySelectorAll('button').length, 0);
+  assert.ok(rows[2].querySelector('select'), 'non-admin user has role selector');
+
+  // Create an invite with CSRF header.
+  p.value('admin-invite-form', 'username', 'alex.stock');
+  p.value('admin-invite-form', 'display_name', 'Alex Stock');
+  p.value('admin-invite-form', 'email', 'alex@example.com');
+  p.value('admin-invite-form', 'role', 'operator');
+  p.submit($('admin-invite-form'));
+  await until(() => $('admin-invites-body').children.length === 1, 'pending invite rendered');
+  const inviteCall = p.state.calls.find(c => c.url === '/api/admin/invites' && c.method === 'POST');
+  assert.equal(inviteCall.headers['X-CSRF-Token'], 'csrf-for-stub.admin');
+  assert.deepEqual(inviteCall.body, { username: 'alex.stock', display_name: 'Alex Stock', email: 'alex@example.com', role: 'operator' });
+
+  // Revoke managed user's Stockroom sessions.
+  const revokeBtn = [...$('admin-accounts-body').children[2].querySelectorAll('button')].find(b => b.textContent === 'Revoke sessions');
+  p.click(revokeBtn);
+  await until(() => /Revoked Stockroom sessions/.test($('accounts-message').textContent), 'sessions revoked');
+  const revokeCall = p.state.calls.find(c => c.url === '/api/admin/accounts/2/revoke-sessions' && c.method === 'POST');
+  assert.equal(revokeCall.headers['X-CSRF-Token'], 'csrf-for-stub.admin');
+});
+
+test('stubbed service: account settings navigation active-state, tablist keyboard reachability, and session cleanup', async () => {
+  const p = stubbedPage({
+    authConfig: { mail_enabled: true, password_reset_enabled: true },
+    override: call => {
+      if (call.url === '/api/admin/accounts' && call.method === 'GET') {
+        return json(200, { mail_enabled: true, accounts: [], invites: [] });
+      }
+      return null;
+    }
+  }), { $, document } = p;
+
+  await p.signedIn(ADMIN);
+  assert.equal($('tab-accounts').hidden, false, 'admin session renders Accounts tab');
+
+  const checkAccountActive = () => {
+    assert.equal($('tab-inventory').getAttribute('aria-selected'), 'false');
+    assert.equal($('tab-reports').getAttribute('aria-selected'), 'false');
+    assert.equal($('tab-accounts').getAttribute('aria-selected'), 'false');
+    assert.equal($('tab-inventory').tabIndex, 0);
+    assert.equal($('tab-reports').tabIndex, -1);
+    assert.equal($('tab-accounts').tabIndex, -1);
+    assert.equal($('account-menu-button').classList.contains('is-active'), true);
+    assert.equal($('open-account-settings').getAttribute('aria-current'), 'page');
+  };
+
+  // 1. Opening Account settings from inventory
+  p.click($('account-menu-button'));
+  p.click($('open-account-settings'));
+  assert.equal($('panel-account').hidden, false);
+  checkAccountActive();
+
+  // 2. Leaving Account settings via Back to inventory
+  const backBtn = $('panel-account').querySelector('[data-open="inventory"]');
+  p.click(backBtn);
+  assert.equal($('panel-inventory').hidden, false);
+  assert.equal($('tab-inventory').getAttribute('aria-selected'), 'true');
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-accounts').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-inventory').tabIndex, 0);
+  assert.equal($('tab-reports').tabIndex, -1);
+  assert.equal($('tab-accounts').tabIndex, -1);
+  assert.equal($('account-menu-button').classList.contains('is-active'), false);
+  assert.equal($('open-account-settings').hasAttribute('aria-current'), false);
+
+  // 1 (cont). Opening Account settings from reports
+  p.click($('tab-reports'));
+  assert.equal($('panel-reports').hidden, false);
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'true');
+  p.click($('account-menu-button'));
+  p.click($('open-account-settings'));
+  assert.equal($('panel-account').hidden, false);
+  checkAccountActive();
+
+  // 2 (cont). Leaving Account settings via clicking #tab-reports
+  p.click($('tab-reports'));
+  assert.equal($('panel-reports').hidden, false);
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'true');
+  assert.equal($('tab-inventory').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-accounts').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-reports').tabIndex, 0);
+  assert.equal($('tab-inventory').tabIndex, -1);
+  assert.equal($('tab-accounts').tabIndex, -1);
+  assert.equal($('account-menu-button').classList.contains('is-active'), false);
+  assert.equal($('open-account-settings').hasAttribute('aria-current'), false);
+
+  // 1 (cont). Opening Account settings from accounts
+  p.click($('tab-accounts'));
+  await until(() => $('panel-accounts').hidden === false, 'accounts panel shown');
+  assert.equal($('tab-accounts').getAttribute('aria-selected'), 'true');
+  p.click($('account-menu-button'));
+  p.click($('open-account-settings'));
+  assert.equal($('panel-account').hidden, false);
+  checkAccountActive();
+
+  // 2 (cont). Leaving Account settings via ArrowRight from #tab-inventory
+  p.key($('tab-inventory'), 'ArrowRight');
+  assert.equal($('panel-reports').hidden, false);
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'true');
+  assert.equal($('tab-inventory').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-accounts').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-reports').tabIndex, 0);
+  assert.equal($('account-menu-button').classList.contains('is-active'), false);
+  assert.equal($('open-account-settings').hasAttribute('aria-current'), false);
+
+  // 2 (cont). Leaving Account settings via clicking #header-add-item
+  p.click($('account-menu-button'));
+  p.click($('open-account-settings'));
+  assert.equal($('panel-account').hidden, false);
+  checkAccountActive();
+  p.click($('header-add-item'));
+  assert.equal($('panel-add').hidden, false);
+  assert.equal($('tab-inventory').getAttribute('aria-selected'), 'true');
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-accounts').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-inventory').tabIndex, 0);
+  assert.equal($('account-menu-button').classList.contains('is-active'), false);
+  assert.equal($('open-account-settings').hasAttribute('aria-current'), false);
+
+  // 3. Opening panel-add and panel-manage keeps #tab-inventory aria-selected="true" and does not set is-active on #account-menu-button
+  assert.equal($('panel-add').hidden, false);
+  assert.equal($('tab-inventory').getAttribute('aria-selected'), 'true');
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-accounts').getAttribute('aria-selected'), 'false');
+  assert.equal($('account-menu-button').classList.contains('is-active'), false);
+  assert.equal($('open-account-settings').hasAttribute('aria-current'), false);
+
+  p.evaluate('showTab("manage")');
+  assert.equal($('panel-manage').hidden, false);
+  assert.equal($('tab-inventory').getAttribute('aria-selected'), 'true');
+  assert.equal($('tab-reports').getAttribute('aria-selected'), 'false');
+  assert.equal($('tab-accounts').getAttribute('aria-selected'), 'false');
+  assert.equal($('account-menu-button').classList.contains('is-active'), false);
+  assert.equal($('open-account-settings').hasAttribute('aria-current'), false);
+
+  // 4. Signing out from Account settings clears #account-menu-button.is-active and #open-account-settings[aria-current]
+  p.click($('account-menu-button'));
+  p.click($('open-account-settings'));
+  assert.equal($('panel-account').hidden, false);
+  checkAccountActive();
+
+  p.click($('account-menu-button'));
+  p.click($('logout'));
+  await until(() => !$('signin-panel').hidden, 'signed out from account settings');
+  assert.equal($('account-menu-button').classList.contains('is-active'), false);
+  assert.equal($('open-account-settings').hasAttribute('aria-current'), false);
+});
+
+test('stubbed service: active top-level tab persistence via URL hash and sanitization', async () => {
+  const makeLocation = (initialHash = '', pathname = '/', search = '') => {
+    const loc = { pathname, search, hash: initialHash };
+    const history = {
+      replaceState: (_state, _title, url) => {
+        const parsed = new URL('http://127.0.0.1' + url);
+        loc.pathname = parsed.pathname;
+        loc.search = parsed.search;
+        loc.hash = parsed.hash;
+      }
+    };
+    return { location: loc, history };
+  };
+
+  // 1. Interactive switching updates or clears URL hash
+  {
+    const { location, history } = makeLocation();
+    const p = stubbedPage({
+      user: ADMIN,
+      location,
+      history,
+      override: call => call.url === '/api/admin/accounts' ? json(200, { mail_enabled: true, accounts: [], invites: [] }) : null
+    });
+    await until(() => !p.$('app-content').hidden && p.inventoryLoaded(), 'signed-in inventory');
+    assert.equal(location.hash, '', 'initial hash is empty');
+
+    // Switch to reports
+    p.click(p.$('tab-reports'));
+    assert.equal(p.$('panel-reports').hidden, false);
+    assert.equal(location.hash, '#reports', 'switching to reports sets #reports');
+
+    // Switch to accounts
+    p.click(p.$('tab-accounts'));
+    await until(() => !p.$('panel-accounts').hidden, 'accounts panel shown');
+    assert.equal(location.hash, '#accounts', 'switching to accounts sets #accounts');
+
+    // Switch to account settings
+    p.click(p.$('account-menu-button'));
+    p.click(p.$('open-account-settings'));
+    assert.equal(p.$('panel-account').hidden, false);
+    assert.equal(location.hash, '#account', 'switching to account sets #account');
+
+    // Switch to inventory clears hash
+    p.click(p.$('tab-inventory'));
+    assert.equal(p.$('panel-inventory').hidden, false);
+    assert.equal(location.hash, '', 'switching to inventory clears hash');
+
+    // Switch to reports, then switch to add clears hash
+    p.click(p.$('tab-reports'));
+    assert.equal(location.hash, '#reports');
+    p.click(p.$('header-add-item'));
+    assert.equal(p.$('panel-add').hidden, false);
+    assert.equal(location.hash, '', 'switching to add clears hash');
+
+    // Switch to reports, then switch to manage clears hash
+    p.click(p.$('tab-reports'));
+    assert.equal(location.hash, '#reports');
+    p.evaluate('showTab("manage")');
+    assert.equal(p.$('panel-manage').hidden, false);
+    assert.equal(location.hash, '', 'switching to manage clears hash');
+  }
+
+  // 2. Refreshing with #reports, #accounts, #account restores that panel
+  {
+    const { location, history } = makeLocation('#reports');
+    const p = stubbedPage({ user: ADMIN, location, history });
+    await until(() => !p.$('app-content').hidden && !p.$('panel-reports').hidden, 'restored reports');
+    assert.equal(p.$('panel-reports').hidden, false);
+    assert.equal(location.hash, '#reports');
+  }
+  {
+    const { location, history } = makeLocation('#accounts');
+    const p = stubbedPage({
+      user: ADMIN,
+      location,
+      history,
+      override: call => call.url === '/api/admin/accounts' ? json(200, { mail_enabled: true, accounts: [], invites: [] }) : null
+    });
+    await until(() => !p.$('app-content').hidden && !p.$('panel-accounts').hidden, 'restored accounts');
+    assert.equal(p.$('panel-accounts').hidden, false);
+    assert.equal(location.hash, '#accounts');
+  }
+  {
+    const { location, history } = makeLocation('#account');
+    const p = stubbedPage({ user: ADMIN, location, history });
+    await until(() => !p.$('app-content').hidden && !p.$('panel-account').hidden, 'restored account');
+    assert.equal(p.$('panel-account').hidden, false);
+    assert.equal(location.hash, '#account');
+  }
+
+  // 3. Refreshing #accounts as non-admin (OPERATOR/VIEWER) falls back to inventory and scrubs #accounts
+  {
+    const { location, history } = makeLocation('#accounts');
+    const p = stubbedPage({ user: OPERATOR, location, history });
+    await until(() => !p.$('app-content').hidden && !p.$('panel-inventory').hidden, 'operator fallback to inventory');
+    assert.equal(p.$('panel-inventory').hidden, false);
+    assert.equal(p.$('panel-accounts').hidden, true);
+    assert.equal(location.hash, '', 'scrubbed #accounts for operator');
+  }
+  {
+    const { location, history } = makeLocation('#accounts');
+    const p = stubbedPage({ user: VIEWER, location, history });
+    await until(() => !p.$('app-content').hidden && !p.$('panel-inventory').hidden, 'viewer fallback to inventory');
+    assert.equal(p.$('panel-inventory').hidden, false);
+    assert.equal(p.$('panel-accounts').hidden, true);
+    assert.equal(location.hash, '', 'scrubbed #accounts for viewer');
+  }
+
+  // 4. Unknown/transient hashes (#add, #manage, #unknown) fall back to inventory
+  for (const hash of ['#add', '#manage', '#unknown']) {
+    const { location, history } = makeLocation(hash);
+    const p = stubbedPage({ user: ADMIN, location, history });
+    await until(() => !p.$('app-content').hidden && !p.$('panel-inventory').hidden, 'fallback to inventory for ' + hash);
+    assert.equal(p.$('panel-inventory').hidden, false);
+  }
+
+  // 5. Signing out clears tab hash while unrelated #top is preserved
+  {
+    const { location, history } = makeLocation('#reports');
+    const p = stubbedPage({ user: ADMIN, location, history });
+    await until(() => !p.$('app-content').hidden && !p.$('panel-reports').hidden, 'reports restored before sign out');
+    assert.equal(location.hash, '#reports');
+    p.click(p.$('account-menu-button'));
+    p.click(p.$('logout'));
+    await until(() => !p.$('signin-panel').hidden, 'signed out from reports');
+    assert.equal(location.hash, '', 'signing out clears #reports hash');
+  }
+  {
+    const { location, history } = makeLocation('#top');
+    const p = stubbedPage({ user: ADMIN, location, history });
+    await until(() => !p.$('app-content').hidden && !p.$('panel-inventory').hidden, 'inventory loaded with #top');
+    p.click(p.$('account-menu-button'));
+    p.click(p.$('logout'));
+    await until(() => !p.$('signin-panel').hidden, 'signed out with #top');
+    assert.equal(location.hash, '#top', 'unrelated #top preserved on sign out');
+  }
+});
+
+test('stubbed service: accounts tab controls disabled lifecycle on actions and error recovery', async () => {
+  let accountsData = {
+    mail_enabled: true,
+    accounts: [
+      { id: 3, username: 'stub.admin', display_name: 'Ada Admin', role: 'operator', can_manage_accounts: true, manageable: false, email: 'admin@example.com', email_verified: true, active_sessions: 1, oidc_linked_count: 0, disabled: false, locked: false },
+      { id: 2, username: 'active.user', display_name: 'Active User', role: 'viewer', can_manage_accounts: false, manageable: true, email: 'active@example.com', email_verified: true, active_sessions: 1, oidc_linked_count: 0, disabled: false, locked: false },
+      { id: 4, username: 'disabled.user', display_name: 'Disabled User', role: 'operator', can_manage_accounts: false, manageable: true, email: 'disabled@example.com', email_verified: false, active_sessions: 0, oidc_linked_count: 0, disabled: true, locked: true }
+    ],
+    invites: [
+      { id: 201, username: 'invited.user', display_name: 'Invited User', email: 'invited@example.com', role: 'viewer', invited_by_username: 'stub.admin', expired: false }
+    ]
+  };
+
+  let actionGate = null;
+  let actionFailStatus = null;
+  let reloadFailStatus = null;
+
+  const p = stubbedPage({
+    user: ADMIN,
+    authConfig: { mail_enabled: true, password_reset_enabled: true },
+    override: call => {
+      if (call.url === '/api/admin/accounts' && call.method === 'GET') {
+        if (reloadFailStatus) {
+          const status = reloadFailStatus;
+          reloadFailStatus = null;
+          return json(status, { detail: 'Accounts reload failed' });
+        }
+        return json(200, accountsData);
+      }
+      if (call.url.startsWith('/api/admin/')) {
+        const respond = () => {
+          if (actionFailStatus) {
+            const status = actionFailStatus;
+            actionFailStatus = null;
+            return json(status, { detail: `Admin action failed with ${status}` });
+          }
+          if (call.url === '/api/admin/invites' && call.method === 'POST') {
+            return json(201, { id: 202, ...call.body, invited_by_username: 'stub.admin', expired: false });
+          }
+          return json(200, { ok: true });
+        };
+        if (actionGate) {
+          return actionGate.promise.then(respond);
+        }
+        return respond();
+      }
+      return null;
+    }
+  });
+
+  const getControls = () => {
+    const rowButtons = [...p.document.querySelectorAll('#admin-accounts-body button, #admin-invites-body button')];
+    const rowSelects = [...p.document.querySelectorAll('#admin-accounts-body select')];
+    const refreshBtn = p.$('refresh-accounts');
+    return { rowButtons, rowSelects, refreshBtn };
+  };
+
+  const assertAllDisabled = label => {
+    const { rowButtons, rowSelects, refreshBtn } = getControls();
+    assert.ok(rowButtons.length >= 6, `${label}: expected row buttons`);
+    assert.ok(rowSelects.length >= 2, `${label}: expected row selects`);
+    assert.equal(refreshBtn.disabled, true, `${label}: refresh-accounts disabled`);
+    for (const btn of rowButtons) assert.equal(btn.disabled, true, `${label}: button "${btn.textContent}" disabled`);
+    for (const sel of rowSelects) assert.equal(sel.disabled, true, `${label}: select disabled`);
+  };
+
+  const assertAllEnabled = label => {
+    const { rowButtons, rowSelects, refreshBtn } = getControls();
+    assert.ok(rowButtons.length >= 6, `${label}: expected row buttons`);
+    assert.ok(rowSelects.length >= 2, `${label}: expected row selects`);
+    assert.equal(refreshBtn.disabled, false, `${label}: refresh-accounts re-enabled`);
+    for (const btn of rowButtons) assert.equal(btn.disabled, false, `${label}: button "${btn.textContent}" re-enabled`);
+    for (const sel of rowSelects) assert.equal(sel.disabled, false, `${label}: select re-enabled`);
+  };
+
+  // Wait for initial inventory
+  await until(() => !p.$('app-content').hidden && p.inventoryLoaded(), 'signed-in inventory');
+  p.click(p.$('tab-accounts'));
+  await until(() => p.document.querySelectorAll('#admin-accounts-body tr').length === 3, 'accounts loaded');
+  assertAllEnabled('Initial load');
+
+  const findButton = (parentSelector, text) => {
+    const btn = [...p.document.querySelectorAll(`${parentSelector} button`)].find(b => b.textContent.trim() === text);
+    assert.ok(btn, `Button with text "${text}" must exist in ${parentSelector}`);
+    return btn;
+  };
+
+  const runGated = async (triggerFn, label) => {
+    let gateResolve;
+    actionGate = { promise: new Promise(res => { gateResolve = res; }) };
+    triggerFn();
+    await until(() => p.$('refresh-accounts').disabled, `${label} in flight`);
+    assertAllDisabled(label + ' in flight');
+    gateResolve();
+    await until(() => !p.$('refresh-accounts').disabled, `${label} settled`);
+    assertAllEnabled(label + ' settled');
+    actionGate = null;
+  };
+
+  // 1. Disable
+  await runGated(() => p.click(findButton('#admin-accounts-body', 'Disable')), 'Disable');
+
+  // 2. Enable
+  await runGated(() => p.click(findButton('#admin-accounts-body', 'Enable')), 'Enable');
+
+  // 3. Save role
+  await runGated(() => p.click(findButton('#admin-accounts-body', 'Save role')), 'Save role');
+
+  // 4. Revoke sessions
+  await runGated(() => p.click(findButton('#admin-accounts-body', 'Revoke sessions')), 'Revoke sessions');
+
+  // 5. Unlock
+  await runGated(() => p.click(findButton('#admin-accounts-body', 'Unlock')), 'Unlock');
+
+  // 6. Submitting #admin-invite-form
+  await runGated(() => {
+    p.value('admin-invite-form', 'username', 'sam.invite');
+    p.value('admin-invite-form', 'display_name', 'Sam Invite');
+    p.value('admin-invite-form', 'email', 'sam@example.com');
+    p.value('admin-invite-form', 'role', 'viewer');
+    p.submit(p.$('admin-invite-form'));
+  }, 'admin-invite-form');
+
+  // 7. Error paths: API 500 error
+  actionFailStatus = 500;
+  await runGated(() => p.click(findButton('#admin-accounts-body', 'Disable')), 'Disable API 500');
+  assert.match(p.$('accounts-message').textContent, /Admin action failed with 500/i);
+
+  // 7. Error paths: API 400 error
+  actionFailStatus = 400;
+  await runGated(() => p.click(findButton('#admin-accounts-body', 'Save role')), 'Save role API 400');
+  assert.match(p.$('accounts-message').textContent, /Admin action failed with 400/i);
+
+  // 7. Error paths: reload error during loadAccounts after action success
+  reloadFailStatus = 500;
+  await runGated(() => p.click(findButton('#admin-accounts-body', 'Unlock')), 'Unlock with reload error');
+  assert.match(p.$('accounts-message').textContent, /Accounts reload failed/i);
+  assert.doesNotMatch(p.$('accounts-message').textContent, /Cleared login throttle/i);
+
+  // 8. mail_enabled: false behavior
+  accountsData = { ...accountsData, mail_enabled: false };
+  p.click(p.$('refresh-accounts'));
+  await until(() => !p.$('refresh-accounts').disabled, 'accounts refreshed with mail_enabled false');
+  const resendBtn = findButton('#admin-invites-body', 'Resend');
+  const revokeInviteBtn = findButton('#admin-invites-body', 'Revoke');
+  assert.equal(resendBtn.disabled, true, 'Resend remains disabled when mail_enabled: false');
+  assert.equal(revokeInviteBtn.disabled, false, 'Revoke re-enables when mail_enabled: false');
+  const accountButtons = [...p.document.querySelectorAll('#admin-accounts-body button')];
+  const accountSelects = [...p.document.querySelectorAll('#admin-accounts-body select')];
+  for (const btn of accountButtons) assert.equal(btn.disabled, false, `Account button "${btn.textContent}" re-enabled`);
+  for (const sel of accountSelects) assert.equal(sel.disabled, false, 'Account select re-enabled');
+
+  // Also verify action lifecycle when mail_enabled: false (Revoke invite in flight and settled)
+  let gateResolve;
+  actionGate = { promise: new Promise(res => { gateResolve = res; }) };
+  p.click(revokeInviteBtn);
+  await until(() => p.$('refresh-accounts').disabled, 'Revoke invite in flight');
+  assertAllDisabled('Revoke invite in flight with mail_enabled false');
+  gateResolve();
+  await until(() => !p.$('refresh-accounts').disabled, 'Revoke invite settled');
+  assert.equal(findButton('#admin-invites-body', 'Resend').disabled, true, 'Resend stays disabled after Revoke settles');
+  assert.equal(findButton('#admin-invites-body', 'Revoke').disabled, false, 'Revoke re-enables after Revoke settles');
+  for (const btn of p.document.querySelectorAll('#admin-accounts-body button')) assert.equal(btn.disabled, false, 'Account button re-enabled');
+  for (const sel of p.document.querySelectorAll('#admin-accounts-body select')) assert.equal(sel.disabled, false, 'Account select re-enabled');
+  actionGate = null;
+});
+
 // ---- Disposable stack ----------------------------------------------------------------------------------
 test('disposable stack: sign in, header navigation, item management, movement actor and sign-out', async () => {
   const { origin, operator: operatorAccount } = disposableTarget();

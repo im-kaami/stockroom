@@ -187,11 +187,12 @@ function Get-OriginalMovementHash {
 }
 
 function Get-EphemeralAuthTables {
-    # Names of auth_sessions / auth_login_throttle when this fingerprint's schema contains them.
-    # Their rows are excluded from backups and from fingerprints; a recovery signs everybody out.
+    # Names of ephemeral auth tables when this fingerprint's schema contains them.
+    # Their rows are excluded from backups and from fingerprints; a recovery signs everybody out
+    # and invalidates pending invite/verification/reset tokens.
     param([Parameter(Mandatory)]$Fingerprint)
     $present = @()
-    foreach ($name in @('auth_sessions', 'auth_login_throttle')) {
+    foreach ($name in @('auth_sessions', 'auth_login_throttle', 'auth_oidc_states', 'auth_account_invites', 'auth_action_tokens', 'auth_action_throttle')) {
         if (@($Fingerprint.schema.columns | Where-Object { ([string]$_).StartsWith("$name.") }).Count -gt 0) { $present += $name }
     }
     return $present

@@ -60,9 +60,11 @@ VIEW_COLUMNS = {
     "stock_movement_daily": ["item_id", "sku", "day", "receipts", "issues", "net", "movement_count"],
 }
 FORBIDDEN_COLUMNS = {"fx_snapshot", "reason", "actor_user_id", "actor_username", "password_hash", "token_hash", "csrf_token", "change",
-                     "password_changed_at", "user_password_changed_at"}
-RAW_TABLES = ("public.items", "public.stock_movements", "public.app_users", "public.auth_sessions",
-              "public.auth_login_throttle", "public.schema_migrations")
+                     "password_changed_at", "user_password_changed_at", "email", "email_verified_at", "can_manage_accounts"}
+RAW_TABLES = ("public.items", "public.stock_movements", "public.app_users", "public.app_user_oidc_identities",
+              "public.auth_sessions", "public.auth_login_throttle", "public.auth_oidc_states",
+              "public.auth_account_invites", "public.auth_action_tokens", "public.auth_action_throttle",
+              "public.schema_migrations")
 WRITES = (
     "INSERT INTO public.items (sku, name, unit_cost) VALUES ('ANALYTICS-X', 'x', 1)",
     "UPDATE public.items SET quantity = quantity",
@@ -73,6 +75,9 @@ WRITES = (
     "UPDATE public.app_users SET role = 'operator'",
     "DELETE FROM public.auth_sessions",
     "UPDATE public.auth_login_throttle SET failure_count = 0",
+    "DELETE FROM public.auth_account_invites",
+    "DELETE FROM public.auth_action_tokens",
+    "DELETE FROM public.auth_action_throttle",
     "INSERT INTO public.schema_migrations (version, name, checksum) VALUES (99, 'x', 'x')",
     "CREATE TABLE public.analytics_probe (id integer)",
     "CREATE TABLE analytics.analytics_probe (id integer)",

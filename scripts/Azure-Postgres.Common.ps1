@@ -734,7 +734,7 @@ function Get-AzureOriginalMovementHash {
 function Get-AzureEphemeralAuthTables {
     param([Parameter(Mandatory)]$Fingerprint)
     $present = @()
-    foreach ($name in @('auth_sessions', 'auth_login_throttle')) {
+    foreach ($name in @('auth_sessions', 'auth_login_throttle', 'auth_oidc_states', 'auth_account_invites', 'auth_action_tokens', 'auth_action_throttle')) {
         if (@($Fingerprint.schema.columns | Where-Object { ([string]$_).StartsWith("$name.") }).Count -gt 0) {
             $present += $name
         }

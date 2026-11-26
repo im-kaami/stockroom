@@ -97,16 +97,18 @@ $DisposableLabel = 'com.cloud-inventory.test-disposable'
 $LiveProject = 'cloud-inventory'
 $LivePorts = @(3100, 8100)
 $ProjectPattern = '\Ainventory-test-[0-9a-f]{10}\z'
-$Verifiers = @('verify_auth.py', 'verify_inventory.py', 'verify_movements.py', 'verify_item_lifecycle.py', 'verify_currency.py', 'verify_saved_reports.py')
-$MinimumSchemaVersion = 4          # 1 baseline, 2 authentication + movement actors, 3 analytics views, 4 session password revision
+$Verifiers = @('verify_auth.py', 'verify_accounts.py', 'verify_inventory.py', 'verify_movements.py', 'verify_item_lifecycle.py', 'verify_currency.py', 'verify_saved_reports.py')
+$MinimumSchemaVersion = 7          # 1 baseline, 2 auth + actors, 3 analytics views, 4 session password revision, 5 OIDC identities/state, 6 account lifecycle + mail tokens, 7 org access sync state
 $AuthOrigin = 'http://127.0.0.1:3190'   # the only browser Origin the test backend allows (compose.test.yaml)
 # Disposable accounts. Key -> environment prefix TEST_<Key>_USERNAME / TEST_<Key>_PASSWORD. ToVerifiers: handed to the verifier containers.
 $Accounts = @(
-    [pscustomobject]@{ Key = 'OPERATOR';  Username = 'test-operator';     Display = 'Test Operator';     Role = 'operator'; ToVerifiers = $true }
-    [pscustomobject]@{ Key = 'OPERATOR2'; Username = 'test-operator-two'; Display = 'Test Operator Two'; Role = 'operator'; ToVerifiers = $true }
-    [pscustomobject]@{ Key = 'VIEWER';    Username = 'test-viewer';       Display = 'Test Viewer';       Role = 'viewer';   ToVerifiers = $true }
-    [pscustomobject]@{ Key = 'LOCKOUT';   Username = 'test-lockout';      Display = 'Test Lockout';      Role = 'viewer';   ToVerifiers = $true }
-    [pscustomobject]@{ Key = 'LIFECYCLE'; Username = 'test-lifecycle';    Display = 'Test Lifecycle';    Role = 'operator'; ToVerifiers = $false }
+    [pscustomobject]@{ Key = 'ADMIN';     Username = 'test-admin';        Display = 'Test Admin';        Role = 'operator'; AccountAdmin = $true;  ToVerifiers = $true }
+    [pscustomobject]@{ Key = 'ADMIN2';    Username = 'test-admin-two';    Display = 'Test Admin Two';    Role = 'viewer';   AccountAdmin = $true;  ToVerifiers = $true }
+    [pscustomobject]@{ Key = 'OPERATOR';  Username = 'test-operator';     Display = 'Test Operator';     Role = 'operator'; AccountAdmin = $false; ToVerifiers = $true }
+    [pscustomobject]@{ Key = 'OPERATOR2'; Username = 'test-operator-two'; Display = 'Test Operator Two'; Role = 'operator'; AccountAdmin = $false; ToVerifiers = $true }
+    [pscustomobject]@{ Key = 'VIEWER';    Username = 'test-viewer';       Display = 'Test Viewer';       Role = 'viewer';   AccountAdmin = $false; ToVerifiers = $true }
+    [pscustomobject]@{ Key = 'LOCKOUT';   Username = 'test-lockout';      Display = 'Test Lockout';      Role = 'viewer';   AccountAdmin = $false; ToVerifiers = $true }
+    [pscustomobject]@{ Key = 'LIFECYCLE'; Username = 'test-lifecycle';    Display = 'Test Lifecycle';    Role = 'operator'; AccountAdmin = $false; ToVerifiers = $false }
 )
 $VerifierAccountVariables = @($Accounts | Where-Object { $_.ToVerifiers } | ForEach-Object { "TEST_$($_.Key)_USERNAME"; "TEST_$($_.Key)_PASSWORD" })
 $EnvironmentNames = @('TEST_PROJECT_NAME', 'TEST_POSTGRES_PASSWORD', 'TEST_APP_DB_PASSWORD', 'TEST_DB_MARKER',
@@ -367,16 +369,22 @@ function Get-PrivilegeMatrixSql {
         foreach ($p in $Granted) { $rows.Add("('$Role $p $Relation', has_table_privilege('$Role', '$Relation', '$p'))") }
         foreach ($p in $Denied) { $rows.Add("('$Role no $p $Relation', NOT has_table_privilege('$Role', '$Relation', '$p'))") }
     }
-    function Add-ColumnRule { param([string]$Role, [string]$Relation, [string]$Column, [bool]$Update)
-        $expr = "has_column_privilege('$Role', '$Relation', '$Column', 'UPDATE')"
-        if ($Update) { $rows.Add("('$Role UPDATE $Relation.$Column', $expr)") } else { $rows.Add("('$Role no UPDATE $Relation.$Column', NOT $expr)") }
+    function Add-ColumnRule { param([string]$Role, [string]$Relation, [string]$Column, [bool]$Allowed, [string]$Privilege = 'UPDATE')
+        $expr = "has_column_privilege('$Role', '$Relation', '$Column', '$Privilege')"
+        if ($Allowed) { $rows.Add("('$Role $Privilege $Relation.$Column', $expr)") } else { $rows.Add("('$Role no $Privilege $Relation.$Column', NOT $expr)") }
     }
     $all = @('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER')
     function Minus { param([string[]]$From, [string[]]$Without) @($From | Where-Object { $Without -notcontains $_ }) }
     $app = 'inventory_app'
     Add-TableRule $app 'public.app_users' @('SELECT') (Minus $all @('SELECT'))
+    Add-TableRule $app 'public.app_user_oidc_identities' @('SELECT') (Minus $all @('SELECT'))
+    Add-TableRule $app 'public.org_access_sync_state' @('SELECT', 'UPDATE') (Minus $all @('SELECT', 'UPDATE'))
     Add-TableRule $app 'public.auth_sessions' @('SELECT', 'INSERT', 'DELETE') (Minus $all @('SELECT', 'INSERT', 'DELETE'))
     Add-TableRule $app 'public.auth_login_throttle' @('SELECT', 'INSERT', 'DELETE') (Minus $all @('SELECT', 'INSERT', 'DELETE'))
+    Add-TableRule $app 'public.auth_oidc_states' @('SELECT', 'INSERT', 'DELETE') (Minus $all @('SELECT', 'INSERT', 'DELETE'))
+    Add-TableRule $app 'public.auth_account_invites' @('SELECT', 'INSERT', 'DELETE') (Minus $all @('SELECT', 'INSERT', 'DELETE'))
+    Add-TableRule $app 'public.auth_action_tokens' @('SELECT', 'INSERT', 'DELETE') (Minus $all @('SELECT', 'INSERT', 'DELETE'))
+    Add-TableRule $app 'public.auth_action_throttle' @('SELECT', 'INSERT', 'DELETE') (Minus $all @('SELECT', 'INSERT', 'DELETE'))
     Add-TableRule $app 'public.stock_movements' @('SELECT', 'INSERT') (Minus $all @('SELECT', 'INSERT'))
     Add-TableRule $app 'public.items' @('SELECT', 'INSERT') @('DELETE', 'TRUNCATE')
     Add-TableRule $app 'public.schema_migrations' @('SELECT') (Minus $all @('SELECT'))
@@ -389,14 +397,25 @@ function Get-PrivilegeMatrixSql {
     $rows.Add("('auth_sessions.user_password_changed_at is NOT NULL timestamptz without a default', EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = 'public.auth_sessions'::regclass AND a.attname = 'user_password_changed_at' AND NOT a.attisdropped AND a.attnotnull AND NOT a.atthasdef AND format_type(a.atttypid, a.atttypmod) = 'timestamp with time zone'))")
     foreach ($column in @('failure_count', 'window_started_at', 'locked_until')) { Add-ColumnRule $app 'public.auth_login_throttle' $column $true }
     Add-ColumnRule $app 'public.auth_login_throttle' 'username_key' $false
-    foreach ($column in @('username', 'role', 'password_hash', 'disabled', 'password_changed_at')) { Add-ColumnRule $app 'public.app_users' $column $false }
+    # Schema 6: least-privilege column-level INSERT and UPDATE allowlists on app_users; can_manage_accounts is never writable by inventory_app.
+    foreach ($column in @('username', 'display_name', 'role', 'password_hash', 'email', 'email_verified_at', 'invited_by_user_id')) { Add-ColumnRule $app 'public.app_users' $column $true 'INSERT' }
+    foreach ($column in @('id', 'can_manage_accounts', 'disabled', 'created_at', 'password_changed_at')) { Add-ColumnRule $app 'public.app_users' $column $false 'INSERT' }
+    foreach ($column in @('role', 'password_hash', 'disabled', 'password_changed_at', 'email', 'email_verified_at')) { Add-ColumnRule $app 'public.app_users' $column $true 'UPDATE' }
+    foreach ($column in @('id', 'username', 'display_name', 'created_at', 'can_manage_accounts', 'invited_by_user_id')) { Add-ColumnRule $app 'public.app_users' $column $false 'UPDATE' }
+    foreach ($column in @('token_hash', 'expires_at', 'accepted_at', 'accepted_user_id', 'revoked_at')) { Add-ColumnRule $app 'public.auth_account_invites' $column $true }
+    foreach ($column in @('id', 'username', 'display_name', 'email', 'role', 'invited_by_user_id', 'created_at')) { Add-ColumnRule $app 'public.auth_account_invites' $column $false }
+    foreach ($column in @('token_hash', 'purpose', 'user_id', 'target_email', 'user_password_changed_at', 'created_at', 'expires_at')) { Add-ColumnRule $app 'public.auth_action_tokens' $column $false }
+    foreach ($column in @('attempt_count', 'window_started_at', 'locked_until')) { Add-ColumnRule $app 'public.auth_action_throttle' $column $true }
+    foreach ($column in @('scope', 'throttle_key')) { Add-ColumnRule $app 'public.auth_action_throttle' $column $false }
+    foreach ($column in @('issuer', 'subject', 'user_id')) { Add-ColumnRule $app 'public.app_user_oidc_identities' $column $false }
     foreach ($column in @('actor_user_id', 'actor_username')) { Add-ColumnRule $app 'public.stock_movements' $column $false }
-    $rows.Add("('inventory_app no USAGE app_users_id_seq', NOT has_sequence_privilege('inventory_app', 'public.app_users_id_seq', 'USAGE'))")
+    $rows.Add("('inventory_app USAGE on app_users_id_seq', has_sequence_privilege('inventory_app', 'public.app_users_id_seq', 'USAGE'))")
+    $rows.Add("('inventory_app no UPDATE on app_users_id_seq', NOT has_sequence_privilege('inventory_app', 'public.app_users_id_seq', 'UPDATE'))")
     $rows.Add("('inventory_app has actor INSERT columns', has_column_privilege('inventory_app', 'public.stock_movements', 'actor_user_id', 'INSERT') AND has_column_privilege('inventory_app', 'public.stock_movements', 'actor_username', 'INSERT'))")
     $rows.Add("('inventory_app no CREATE on public', NOT has_schema_privilege('inventory_app', 'public', 'CREATE'))")
     $rows.Add("('inventory_app no access to schema analytics', NOT has_schema_privilege('inventory_app', 'analytics', 'USAGE'))")
     $analytics = 'inventory_analytics'
-    foreach ($table in @('items', 'stock_movements', 'app_users', 'auth_sessions', 'auth_login_throttle', 'schema_migrations')) {
+    foreach ($table in @('items', 'stock_movements', 'app_users', 'app_user_oidc_identities', 'org_access_sync_state', 'auth_sessions', 'auth_login_throttle', 'auth_oidc_states', 'auth_account_invites', 'auth_action_tokens', 'auth_action_throttle', 'schema_migrations')) {
         Add-TableRule $analytics "public.$table" @() $all
     }
     foreach ($view in @('analytics.item_stock', 'analytics.stock_movement_daily')) { Add-TableRule $analytics $view @('SELECT') (Minus $all @('SELECT')) }
@@ -896,10 +915,10 @@ try {
     $schemaShape = (Invoke-TestSql "SELECT (SELECT max(version) FROM public.schema_migrations) || '|' || (SELECT count(*) FROM public.app_users) || '|' || (SELECT count(*) FROM public.auth_sessions) || '|' || (SELECT count(*) FROM public.auth_login_throttle) || '|' || (SELECT count(*) FROM public.stock_movements WHERE actor_user_id IS NOT NULL) || '|' || (SELECT count(*) FROM analytics.item_stock) || '|' || (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'inventory_analytics');").StdOut.Trim()
     Add-Step 'Migrated schema: version, no seeded account/session/throttle row, analytics views present, analytics role NOLOGIN' ($schemaShape -ceq "$($state.Version)|0|0|0|0|0|false") $schemaShape
     $privileges = Test-PrivilegeMatrix
-    Add-Step 'Privilege matrix: inventory_app (accounts SELECT-only, sessions/throttle narrow, history append-only) and inventory_analytics (views SELECT only, nothing else)' $privileges.Passed $privileges.Detail
+    Add-Step 'Privilege matrix: inventory_app (least-privilege column allowlists on app_users, ephemeral token/session/throttle tables, history append-only) and inventory_analytics (views SELECT only, nothing else)' $privileges.Passed $privileges.Detail
 
     $null = Invoke-Compose @('build', 'verifier')
-    $null = Invoke-Compose @('up', '-d', '--build', '--wait', '--wait-timeout', '300', 'backend', 'frontend')
+    $null = Invoke-Compose @('up', '-d', '--build', '--wait', '--wait-timeout', '300', 'mail', 'backend', 'frontend')
     $portLine = (Invoke-Compose @('port', 'frontend', '80')).StdOut.Trim()
     $portMatch = [regex]::Match($portLine, '\A127\.0\.0\.1:(\d+)\z')
     if (-not $portMatch.Success) { throw "Frontend is not published on loopback only: '$portLine'" }
@@ -907,27 +926,36 @@ try {
     if ($LivePorts -contains $port) { throw "Frontend port $port is a live port." }
     $state.Origin = "http://127.0.0.1:$port"
     $published = @((Invoke-Docker -Arguments @('ps', '--filter', "label=com.docker.compose.project=$Project", '--format', '{{.Names}}|{{.Ports}}')).StdOut -split "`n" | Where-Object { $_.Trim() })
-    $dbBackendPublished = @($published | Where-Object { $_ -match '-(db|backend)-\d+\|.*->' })
+    $dbBackendPublished = @($published | Where-Object { $_ -match '-(db|backend|mail)-\d+\|.*->' })
     Add-Step 'Only the frontend is published, on loopback, ephemeral port' (($dbBackendPublished.Count -eq 0) -and (@($published | Where-Object { $_ -match '-frontend-\d+\|.*127\.0\.0\.1:\d+->80' }).Count -eq 1) -and (-not (($published -join ' ') -match '0\.0\.0\.0|\[::\]'))) ($published -join '; ')
     $internal = Invoke-Docker -Arguments @('network', 'inspect', '--format', '{{.Name}} internal={{.Internal}}', "${Project}_internal")
-    Add-Step 'Database and backend live on an internal (no outbound) network' ($internal.StdOut.Trim() -eq "${Project}_internal internal=true") $internal.StdOut.Trim()
+    Add-Step 'Database, mail and backend live on an internal (no outbound) network' ($internal.StdOut.Trim() -eq "${Project}_internal internal=true") $internal.StdOut.Trim()
 
     Write-Host '4b. Disposable sign-in accounts (scripts/Manage-Users.ps1, test project only)'
     $failuresBeforeAccounts = $failures.Count
     foreach ($account in $Accounts) {
-        $run = Invoke-ManageUsers @('-Operation', 'Add', '-Username', $account.Username, '-DisplayName', $account.Display, '-Role', $account.Role, '-PasswordEnvironmentVariable', "TEST_$($account.Key)_PASSWORD")
-        $added = ($run.ExitCode -eq 0) -and ($run.StdOut -match "added user $([regex]::Escape($account.Username)) with role $($account.Role)")
-        Add-Step "Account $($account.Username) ($($account.Role)) provisioned" $added $(if ($added) { ($run.StdOut -split "`n" | Select-Object -Last 1) } else { "exit $($run.ExitCode): $($run.StdOut) $($run.StdErr)" })
+        $manageArgs = @('-Operation', 'Add', '-Username', $account.Username, '-DisplayName', $account.Display, '-Role', $account.Role, '-PasswordEnvironmentVariable', "TEST_$($account.Key)_PASSWORD")
+        if ($account.AccountAdmin) { $manageArgs += '-AccountAdmin' }
+        $run = Invoke-ManageUsers $manageArgs
+        $expectedPattern = if ($account.AccountAdmin) { "added user $([regex]::Escape($account.Username)) with role $($account.Role) \(account admin\)" } else { "added user $([regex]::Escape($account.Username)) with role $($account.Role)" }
+        $added = ($run.ExitCode -eq 0) -and ($run.StdOut -match $expectedPattern)
+        $roleLabel = if ($account.AccountAdmin) { "$($account.Role), account admin" } else { $account.Role }
+        Add-Step "Account $($account.Username) ($roleLabel) provisioned" $added $(if ($added) { ($run.StdOut -split "`n" | Select-Object -Last 1) } else { "exit $($run.ExitCode): $($run.StdOut) $($run.StdErr)" })
     }
     if ($failures.Count -gt $failuresBeforeAccounts) { throw 'Account provisioning failed; nothing else can sign in.' }
     $accountSql = @'
-SELECT string_agg(username || ':' || role || ':' || disabled || ':' || (password_hash ~ '^\$argon2id\$v=19\$m=')::text, ',' ORDER BY username COLLATE "C") FROM public.app_users;
+SELECT string_agg(username || ':' || role || ':' || disabled || ':' || can_manage_accounts || ':' || (password_hash ~ '^\$argon2id\$v=19\$m=')::text, ',' ORDER BY username COLLATE "C") FROM public.app_users;
 '@
     $orderedNames = @($Accounts | ForEach-Object { $_.Username }); [Array]::Sort($orderedNames, [StringComparer]::Ordinal)
-    $expectedAccounts = ($orderedNames | ForEach-Object { $name = $_; $account = @($Accounts | Where-Object { $_.Username -ceq $name })[0]; "${name}:$($account.Role):false:true" }) -join ','
+    $expectedAccounts = ($orderedNames | ForEach-Object {
+        $name = $_
+        $account = @($Accounts | Where-Object { $_.Username -ceq $name })[0]
+        $adminFlag = if ($account.AccountAdmin) { 'true' } else { 'false' }
+        "${name}:$($account.Role):false:${adminFlag}:true"
+    }) -join ','
     $storedAccounts = (Invoke-TestSql $accountSql).StdOut.Trim()
-    Add-Step 'Accounts exist with the intended roles, enabled, and only an Argon2id hash stored' ($storedAccounts -ceq $expectedAccounts) $storedAccounts
-    $evidence.accounts = @($Accounts | ForEach-Object { [ordered]@{ username = $_.Username; role = $_.Role; toVerifiers = $_.ToVerifiers } })
+    Add-Step 'Accounts exist with the intended roles, admin capabilities, enabled, and only an Argon2id hash stored' ($storedAccounts -ceq $expectedAccounts) $storedAccounts
+    $evidence.accounts = @($Accounts | ForEach-Object { [ordered]@{ username = $_.Username; role = $_.Role; accountAdmin = $_.AccountAdmin; toVerifiers = $_.ToVerifiers } })
 
     Write-Host '5. Guard phase: verifiers and DOM test must refuse'
     $fingerprintGuardBefore = Get-DatabaseFingerprint -Container $state.DbId
@@ -970,6 +998,7 @@ SELECT string_agg(username || ':' || role || ':' || disabled || ':' || (password
     foreach ($case in @(
             @('verify_inventory.py', 'TEST_OPERATOR_PASSWORD', ''), @('verify_inventory.py', 'TEST_OPERATOR_USERNAME', ''),
             @('verify_auth.py', 'TEST_LOCKOUT_USERNAME', ''), @('verify_auth.py', 'TEST_VIEWER_PASSWORD', ''),
+            @('verify_accounts.py', 'TEST_ADMIN_PASSWORD', ''), @('verify_accounts.py', 'TEST_MAIL_API_URL', ''),
             @('verify_movements.py', 'TEST_OPERATOR_PASSWORD', 'short'), @('verify_item_lifecycle.py', 'TEST_OPERATOR_USERNAME', 'Not A Valid Name'),
             @('verify_currency.py', 'TEST_OPERATOR_USERNAME', ''), @('verify_readiness.py', 'TEST_VIEWER_PASSWORD', ''))) {
         $result = Invoke-Verifier $case[0] @{ $case[1] = $case[2] }
@@ -990,9 +1019,13 @@ SELECT string_agg(username || ':' || role || ':' || disabled || ':' || (password
     Add-Step 'Refusals changed nothing in the test database' (($guardDiff.Count -eq 0) -and ((Get-DatabaseMarker) -eq $Marker)) ($guardDiff -join ' | ')
 
     Write-Host '6. Verifiers'
+    $unitResult = Invoke-Compose -AllowFailure -Arguments @('run', '--rm', '-T', '--no-deps', 'verifier', 'python', '-m', 'unittest', '-v', 'test_mailer', 'test_oidc', 'test_accounts', 'test_session_revocation', 'test_access_sync')
+    $unitPassed = ($unitResult.ExitCode -eq 0) -and (($unitResult.StdErr + "`n" + $unitResult.StdOut) -match '(?m)^OK\s*$')
+    Add-Step 'Backend unit tests (test_mailer, test_oidc, test_accounts, test_session_revocation, test_access_sync)' $unitPassed $(if ($unitPassed) { 'exit 0 and unittest OK' } else { (Get-FailureText $unitResult) })
     $result = Invoke-Verifier 'verify_readiness.py' @{ TEST_EXPECT_FRESH_DATABASE = '1' }
     Add-Step 'verify_readiness.py (fresh database)' (Test-VerifierPassed $result 'verify_readiness.py') $(if (Test-VerifierPassed $result 'verify_readiness.py') { 'exit 0 and pass marker printed' } else { (Get-FailureText $result) })
     $verifierOutput = [ordered]@{}
+    $verifierOutput['unittest'] = ($unitResult.StdOut + "`n" + $unitResult.StdErr).Trim()
     foreach ($script in $Verifiers) {
         $result = Invoke-Verifier $script
         $verifierOutput[$script] = ($result.StdOut + "`n" + $result.StdErr).Trim()

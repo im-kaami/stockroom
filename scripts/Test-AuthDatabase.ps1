@@ -381,13 +381,13 @@ print("$argon2id$v=19$m=65536,t=3,p=4$" + enc(salt) + "$" + enc(digest))
     Add-Step 'New strict restore drill accepts the old-format backup (new checks skipped, nothing unexpected)' ($drillOld.Passed -and $missing.Count -eq 0 -and $drillOld.Fails.Count -eq 0) "$($drillOld.Checks) checks; missing: $($missing -join ' | '); old dump keys: $oldKeys"
 
     # ---- 4. migrate -------------------------------------------------------------------------
-    Write-Host '4. Apply 0002, 0003 and 0004'
+    Write-Host '4. Apply 0002, 0003, 0004, 0005 and 0006'
     $dryAll = Invoke-Script 'Update-Database.ps1' @('-ProjectName', $Project)
-    Add-Step 'Dry run lists 0002, 0003 and 0004 as pending' (($dryAll.ExitCode -eq 0) -and ($dryAll.StdOut -match '0002_authentication_and_actor pending') -and ($dryAll.StdOut -match '0003_analytics_views pending') -and ($dryAll.StdOut -match '0004_session_password_revision pending') -and ($dryAll.StdOut -match 'DRY RUN complete: 3 migration\(s\) pending') -and ($dryAll.StdOut -match 'ROLE inventory_analytics exists \(left unchanged\)')) ($dryAll.StdOut -split "`n" | Select-Object -Last 1)
+    Add-Step 'Dry run lists 0002, 0003, 0004, 0005 and 0006 as pending' (($dryAll.ExitCode -eq 0) -and ($dryAll.StdOut -match '0002_authentication_and_actor pending') -and ($dryAll.StdOut -match '0003_analytics_views pending') -and ($dryAll.StdOut -match '0004_session_password_revision pending') -and ($dryAll.StdOut -match '0005_oidc_identities pending') -and ($dryAll.StdOut -match '0006_account_management_and_mail_tokens pending') -and ($dryAll.StdOut -match 'DRY RUN complete: 5 migration\(s\) pending') -and ($dryAll.StdOut -match 'ROLE inventory_analytics exists \(left unchanged\)')) ($dryAll.StdOut -split "`n" | Select-Object -Last 1)
     $applyAll = Invoke-Script 'Update-Database.ps1' @('-ProjectName', $Project, '-Apply')
-    Add-Step 'Apply: 0002, 0003 and 0004 applied in this run, schema version 4' (($applyAll.ExitCode -eq 0) -and ($applyAll.StdOut -match 'APPLY complete: 3 migration\(s\) applied in this run\. Schema version: 4\.')) ($applyAll.StdOut -split "`n" | Select-Object -Last 1)
+    Add-Step 'Apply: 0002 through 0006 applied in this run, schema version 6' (($applyAll.ExitCode -eq 0) -and ($applyAll.StdOut -match 'APPLY complete: 5 migration\(s\) applied in this run\. Schema version: 6\.')) ($applyAll.StdOut -split "`n" | Select-Object -Last 1)
     $again = Invoke-Script 'Update-Database.ps1' @('-ProjectName', $Project, '-Apply')
-    Add-Step 'Applying again applies 0' (($again.ExitCode -eq 0) -and ($again.StdOut -match 'APPLY complete: 0 migration\(s\) applied in this run\. Schema version: 4\.')) ''
+    Add-Step 'Applying again applies 0' (($again.ExitCode -eq 0) -and ($again.StdOut -match 'APPLY complete: 0 migration\(s\) applied in this run\. Schema version: 6\.')) ''
     $digestAfter = (Invoke-Sql $LegacyDigestSql).StdOut.Trim()
     Add-Step 'Historical items and stock_movements rows are unchanged by the migrations' ($digestBefore -ceq $digestAfter) ($digestAfter -replace "`n", '; ')
     $fingerprintPost = Get-DatabaseFingerprint -Container $DbName
@@ -399,12 +399,32 @@ print("$argon2id$v=19$m=65536,t=3,p=4$" + enc(salt) + "$" + enc(digest))
 
     $probes = @(
         @('app_users: app SELECT', "has_table_privilege('inventory_app','public.app_users','SELECT')", 't'),
-        @('app_users: app INSERT', "has_table_privilege('inventory_app','public.app_users','INSERT')", 'f'),
+        @('app_users: app INSERT (table)', "has_table_privilege('inventory_app','public.app_users','INSERT')", 'f'),
+        @('app_users: app INSERT username', "has_column_privilege('inventory_app','public.app_users','username','INSERT')", 't'),
+        @('app_users: app INSERT display_name', "has_column_privilege('inventory_app','public.app_users','display_name','INSERT')", 't'),
+        @('app_users: app INSERT role', "has_column_privilege('inventory_app','public.app_users','role','INSERT')", 't'),
+        @('app_users: app INSERT password_hash', "has_column_privilege('inventory_app','public.app_users','password_hash','INSERT')", 't'),
+        @('app_users: app INSERT email', "has_column_privilege('inventory_app','public.app_users','email','INSERT')", 't'),
+        @('app_users: app INSERT email_verified_at', "has_column_privilege('inventory_app','public.app_users','email_verified_at','INSERT')", 't'),
+        @('app_users: app INSERT invited_by_user_id', "has_column_privilege('inventory_app','public.app_users','invited_by_user_id','INSERT')", 't'),
+        @('app_users: app INSERT can_manage_accounts', "has_column_privilege('inventory_app','public.app_users','can_manage_accounts','INSERT')", 'f'),
+        @('app_users: app INSERT id', "has_column_privilege('inventory_app','public.app_users','id','INSERT')", 'f'),
         @('app_users: app UPDATE (table)', "has_table_privilege('inventory_app','public.app_users','UPDATE')", 'f'),
-        @('app_users: app UPDATE role', "has_column_privilege('inventory_app','public.app_users','role','UPDATE')", 'f'),
-        @('app_users: app UPDATE password_hash', "has_column_privilege('inventory_app','public.app_users','password_hash','UPDATE')", 'f'),
+        @('app_users: app UPDATE role', "has_column_privilege('inventory_app','public.app_users','role','UPDATE')", 't'),
+        @('app_users: app UPDATE password_hash', "has_column_privilege('inventory_app','public.app_users','password_hash','UPDATE')", 't'),
+        @('app_users: app UPDATE disabled', "has_column_privilege('inventory_app','public.app_users','disabled','UPDATE')", 't'),
+        @('app_users: app UPDATE password_changed_at', "has_column_privilege('inventory_app','public.app_users','password_changed_at','UPDATE')", 't'),
+        @('app_users: app UPDATE email', "has_column_privilege('inventory_app','public.app_users','email','UPDATE')", 't'),
+        @('app_users: app UPDATE email_verified_at', "has_column_privilege('inventory_app','public.app_users','email_verified_at','UPDATE')", 't'),
+        @('app_users: app UPDATE can_manage_accounts', "has_column_privilege('inventory_app','public.app_users','can_manage_accounts','UPDATE')", 'f'),
+        @('app_users: app UPDATE username', "has_column_privilege('inventory_app','public.app_users','username','UPDATE')", 'f'),
+        @('app_users: app UPDATE invited_by_user_id', "has_column_privilege('inventory_app','public.app_users','invited_by_user_id','UPDATE')", 'f'),
         @('app_users: app DELETE', "has_table_privilege('inventory_app','public.app_users','DELETE')", 'f'),
-        @('app_users_id_seq: app USAGE', "has_sequence_privilege('inventory_app','public.app_users_id_seq','USAGE')", 'f'),
+        @('app_users_id_seq: app USAGE', "has_sequence_privilege('inventory_app','public.app_users_id_seq','USAGE')", 't'),
+        @('app_user_oidc_identities: app SELECT', "has_table_privilege('inventory_app','public.app_user_oidc_identities','SELECT')", 't'),
+        @('app_user_oidc_identities: app INSERT', "has_table_privilege('inventory_app','public.app_user_oidc_identities','INSERT')", 'f'),
+        @('app_user_oidc_identities: app UPDATE', "has_table_privilege('inventory_app','public.app_user_oidc_identities','UPDATE')", 'f'),
+        @('app_user_oidc_identities: app DELETE', "has_table_privilege('inventory_app','public.app_user_oidc_identities','DELETE')", 'f'),
         @('auth_sessions: app SELECT', "has_table_privilege('inventory_app','public.auth_sessions','SELECT')", 't'),
         @('auth_sessions: app INSERT', "has_table_privilege('inventory_app','public.auth_sessions','INSERT')", 't'),
         @('auth_sessions: app DELETE', "has_table_privilege('inventory_app','public.auth_sessions','DELETE')", 't'),
@@ -426,6 +446,33 @@ print("$argon2id$v=19$m=65536,t=3,p=4$" + enc(salt) + "$" + enc(digest))
         @('auth_login_throttle: app UPDATE window_started_at', "has_column_privilege('inventory_app','public.auth_login_throttle','window_started_at','UPDATE')", 't'),
         @('auth_login_throttle: app UPDATE locked_until', "has_column_privilege('inventory_app','public.auth_login_throttle','locked_until','UPDATE')", 't'),
         @('auth_login_throttle: app UPDATE username_key', "has_column_privilege('inventory_app','public.auth_login_throttle','username_key','UPDATE')", 'f'),
+        @('auth_oidc_states: app SELECT', "has_table_privilege('inventory_app','public.auth_oidc_states','SELECT')", 't'),
+        @('auth_oidc_states: app INSERT', "has_table_privilege('inventory_app','public.auth_oidc_states','INSERT')", 't'),
+        @('auth_oidc_states: app DELETE', "has_table_privilege('inventory_app','public.auth_oidc_states','DELETE')", 't'),
+        @('auth_oidc_states: app UPDATE', "has_table_privilege('inventory_app','public.auth_oidc_states','UPDATE')", 'f'),
+        @('auth_account_invites: app SELECT', "has_table_privilege('inventory_app','public.auth_account_invites','SELECT')", 't'),
+        @('auth_account_invites: app INSERT', "has_table_privilege('inventory_app','public.auth_account_invites','INSERT')", 't'),
+        @('auth_account_invites: app DELETE', "has_table_privilege('inventory_app','public.auth_account_invites','DELETE')", 't'),
+        @('auth_account_invites: app UPDATE (table)', "has_table_privilege('inventory_app','public.auth_account_invites','UPDATE')", 'f'),
+        @('auth_account_invites: app UPDATE token_hash', "has_column_privilege('inventory_app','public.auth_account_invites','token_hash','UPDATE')", 't'),
+        @('auth_account_invites: app UPDATE expires_at', "has_column_privilege('inventory_app','public.auth_account_invites','expires_at','UPDATE')", 't'),
+        @('auth_account_invites: app UPDATE accepted_at', "has_column_privilege('inventory_app','public.auth_account_invites','accepted_at','UPDATE')", 't'),
+        @('auth_account_invites: app UPDATE accepted_user_id', "has_column_privilege('inventory_app','public.auth_account_invites','accepted_user_id','UPDATE')", 't'),
+        @('auth_account_invites: app UPDATE revoked_at', "has_column_privilege('inventory_app','public.auth_account_invites','revoked_at','UPDATE')", 't'),
+        @('auth_account_invites: app UPDATE role', "has_column_privilege('inventory_app','public.auth_account_invites','role','UPDATE')", 'f'),
+        @('auth_action_tokens: app SELECT', "has_table_privilege('inventory_app','public.auth_action_tokens','SELECT')", 't'),
+        @('auth_action_tokens: app INSERT', "has_table_privilege('inventory_app','public.auth_action_tokens','INSERT')", 't'),
+        @('auth_action_tokens: app DELETE', "has_table_privilege('inventory_app','public.auth_action_tokens','DELETE')", 't'),
+        @('auth_action_tokens: app UPDATE', "has_table_privilege('inventory_app','public.auth_action_tokens','UPDATE')", 'f'),
+        @('auth_action_throttle: app SELECT', "has_table_privilege('inventory_app','public.auth_action_throttle','SELECT')", 't'),
+        @('auth_action_throttle: app INSERT', "has_table_privilege('inventory_app','public.auth_action_throttle','INSERT')", 't'),
+        @('auth_action_throttle: app DELETE', "has_table_privilege('inventory_app','public.auth_action_throttle','DELETE')", 't'),
+        @('auth_action_throttle: app UPDATE (table)', "has_table_privilege('inventory_app','public.auth_action_throttle','UPDATE')", 'f'),
+        @('auth_action_throttle: app UPDATE attempt_count', "has_column_privilege('inventory_app','public.auth_action_throttle','attempt_count','UPDATE')", 't'),
+        @('auth_action_throttle: app UPDATE window_started_at', "has_column_privilege('inventory_app','public.auth_action_throttle','window_started_at','UPDATE')", 't'),
+        @('auth_action_throttle: app UPDATE locked_until', "has_column_privilege('inventory_app','public.auth_action_throttle','locked_until','UPDATE')", 't'),
+        @('auth_action_throttle: app UPDATE scope', "has_column_privilege('inventory_app','public.auth_action_throttle','scope','UPDATE')", 'f'),
+        @('new ephemeral tables own zero sequences', "NOT EXISTS (SELECT 1 FROM pg_depend d JOIN pg_class seq ON seq.oid = d.objid AND seq.relkind = 'S' JOIN pg_class tbl ON tbl.oid = d.refobjid WHERE tbl.relname IN ('auth_account_invites','auth_action_tokens','auth_action_throttle'))", 't'),
         @('stock_movements: app SELECT', "has_table_privilege('inventory_app','public.stock_movements','SELECT')", 't'),
         @('stock_movements: app INSERT', "has_table_privilege('inventory_app','public.stock_movements','INSERT')", 't'),
         @('stock_movements: app UPDATE actor_user_id', "has_column_privilege('inventory_app','public.stock_movements','actor_user_id','UPDATE')", 'f'),
@@ -435,7 +482,12 @@ print("$argon2id$v=19$m=65536,t=3,p=4$" + enc(salt) + "$" + enc(digest))
         @('analytics: SELECT items', "has_table_privilege('inventory_analytics','public.items','SELECT')", 'f'),
         @('analytics: SELECT stock_movements', "has_table_privilege('inventory_analytics','public.stock_movements','SELECT')", 'f'),
         @('analytics: SELECT app_users', "has_table_privilege('inventory_analytics','public.app_users','SELECT')", 'f'),
+        @('analytics: SELECT app_user_oidc_identities', "has_table_privilege('inventory_analytics','public.app_user_oidc_identities','SELECT')", 'f'),
         @('analytics: SELECT auth_sessions', "has_table_privilege('inventory_analytics','public.auth_sessions','SELECT')", 'f'),
+        @('analytics: SELECT auth_oidc_states', "has_table_privilege('inventory_analytics','public.auth_oidc_states','SELECT')", 'f'),
+        @('analytics: SELECT auth_account_invites', "has_table_privilege('inventory_analytics','public.auth_account_invites','SELECT')", 'f'),
+        @('analytics: SELECT auth_action_tokens', "has_table_privilege('inventory_analytics','public.auth_action_tokens','SELECT')", 'f'),
+        @('analytics: SELECT auth_action_throttle', "has_table_privilege('inventory_analytics','public.auth_action_throttle','SELECT')", 'f'),
         @('analytics: SELECT schema_migrations', "has_table_privilege('inventory_analytics','public.schema_migrations','SELECT')", 'f'),
         @('analytics: USAGE on schema analytics', "has_schema_privilege('inventory_analytics','analytics','USAGE')", 't'),
         @('analytics: CREATE on schema analytics', "has_schema_privilege('inventory_analytics','analytics','CREATE')", 'f'),
@@ -452,6 +504,7 @@ print("$argon2id$v=19$m=65536,t=3,p=4$" + enc(salt) + "$" + enc(digest))
         @('actor both-or-neither check is validated', "(SELECT convalidated FROM pg_constraint WHERE conname = 'stock_movements_actor_both_or_neither')", 't'),
         @('actor foreign keys restrict deletes', "(SELECT count(*) FROM pg_constraint WHERE conrelid = 'public.stock_movements'::regclass AND contype = 'f' AND confdeltype = 'r' AND conname LIKE 'stock_movements_actor%')::text = '2'", 't'),
         @('sessions user foreign key restricts deletes', "(SELECT confdeltype = 'r' FROM pg_constraint WHERE conrelid = 'public.auth_sessions'::regclass AND contype = 'f')", 't'),
+        @('oidc identity user foreign key restricts deletes', "(SELECT confdeltype = 'r' FROM pg_constraint WHERE conrelid = 'public.app_user_oidc_identities'::regclass AND contype = 'f')", 't'),
         @('session indexes exist', "(SELECT count(*) FROM pg_indexes WHERE tablename = 'auth_sessions' AND indexname IN ('auth_sessions_user_id', 'auth_sessions_expires_at'))::text = '2'", 't'),
         @('analytics role: still NOLOGIN', "(SELECT NOT rolcanlogin FROM pg_roles WHERE rolname = 'inventory_analytics')", 't')
     )
@@ -472,10 +525,13 @@ print("$argon2id$v=19$m=65536,t=3,p=4$" + enc(salt) + "$" + enc(digest))
         @('An invalid role is refused (23514)', "INSERT INTO public.app_users (username, display_name, role, password_hash) VALUES ('rolecheck', 'x', 'admin', '`$argon2id`$v=19`$aaaaaaaaaaaaaaaaaaaa')", '23514'),
         @('A non-argon2id hash is refused (23514)', "INSERT INTO public.app_users (username, display_name, role, password_hash) VALUES ('hashcheck', 'x', 'viewer', 'plain-text-password')", '23514'),
         @('An uppercase or short username is refused (23514)', "INSERT INTO public.app_users (username, display_name, role, password_hash) VALUES ('Ab', 'x', 'viewer', '`$argon2id`$v=19`$aaaaaaaaaaaaaaaaaaaa')", '23514'),
+        @('An email without email_verified_at is refused (23514)', "INSERT INTO public.app_users (username, display_name, role, password_hash, email) VALUES ('mailpair1', 'x', 'viewer', '`$argon2id`$v=19`$aaaaaaaaaaaaaaaaaaaa', 'a@example.com')", '23514'),
+        @('An uppercase email is refused (23514)', "INSERT INTO public.app_users (username, display_name, role, password_hash, email, email_verified_at) VALUES ('mailcase1', 'x', 'viewer', '`$argon2id`$v=19`$aaaaaaaaaaaaaaaaaaaa', 'Upper@example.com', now())", '23514'),
         @('An empty throttle key is refused (23514)', "INSERT INTO public.auth_login_throttle (username_key, failure_count) VALUES ('', 0)", '23514'),
         @('A negative failure count is refused (23514)', "INSERT INTO public.auth_login_throttle (username_key, failure_count) VALUES ('someone', -1)", '23514'),
         @('A session token hash of the wrong length is refused (23514)', "INSERT INTO public.auth_sessions (token_hash, user_id, csrf_token, expires_at, user_password_changed_at) VALUES ('\x00'::bytea, 1, repeat('c', 32), now() + interval '1 hour', now())", '23514'),
-        @('A session without a password revision is refused, even for the admin (23502, migration 0004)', "INSERT INTO public.auth_sessions (token_hash, user_id, csrf_token, expires_at) VALUES (decode(repeat('ab', 32), 'hex'), 1, repeat('c', 32), now() + interval '1 hour')", '23502')
+        @('A session without a password revision is refused, even for the admin (23502, migration 0004)', "INSERT INTO public.auth_sessions (token_hash, user_id, csrf_token, expires_at) VALUES (decode(repeat('ab', 32), 'hex'), 1, repeat('c', 32), now() + interval '1 hour')", '23502'),
+        @('An action token with wrong purpose or mismatched target_email is refused (23514)', "INSERT INTO public.auth_action_tokens (token_hash, purpose, user_id, target_email, user_password_changed_at, expires_at) VALUES (decode(repeat('ab', 32), 'hex'), 'email_verify', 1, NULL, now(), now() + interval '10 minutes')", '23514')
     )
     foreach ($case in $expectError) {
         $run = Invoke-Sql $case[1] -AllowFailure -Extra @('-v', 'VERBOSITY=sqlstate')
@@ -567,40 +623,74 @@ FROM public.app_users u, generate_series(1, 2) g;
     $secrets.Add($newHash)
     Add-Step 'ResetPassword stores a new hash, moves password_changed_at and revokes sessions' (($reset.ExitCode -eq 0) -and ($newHash -ne $oldHash) -and ((Get-Scalar "SELECT password_changed_at > created_at FROM public.app_users WHERE username = 'bob.viewer'") -eq 't') -and ((Get-SessionCount 'bob.viewer') -eq '0')) $reset.StdOut
     $null = Invoke-Sql $seedSessions
+    $null = Invoke-Sql "INSERT INTO public.auth_action_tokens (token_hash, purpose, user_id, target_email, user_password_changed_at, expires_at) SELECT decode(repeat('91', 32), 'hex'), 'password_reset', u.id, NULL, u.password_changed_at, now() + interval '15 minutes' FROM public.app_users u WHERE u.username = 'alice';"
     $disable = Invoke-Manage @('-Operation', 'Disable', '-Username', 'alice')
-    Add-Step 'Disable blocks the account and revokes its sessions' (($disable.ExitCode -eq 0) -and ((Get-Scalar "SELECT disabled FROM public.app_users WHERE username = 'alice'") -eq 't') -and ((Get-SessionCount 'alice') -eq '0') -and ((Get-SessionCount 'bob.viewer') -eq '2')) $disable.StdOut
+    Add-Step 'Disable blocks the account and revokes its sessions and action tokens' (($disable.ExitCode -eq 0) -and ((Get-Scalar "SELECT disabled FROM public.app_users WHERE username = 'alice'") -eq 't') -and ((Get-SessionCount 'alice') -eq '0') -and ((Get-Scalar "SELECT count(*) FROM public.auth_action_tokens") -eq '0') -and ((Get-SessionCount 'bob.viewer') -eq '2')) $disable.StdOut
     $enable = Invoke-Manage @('-Operation', 'Enable', '-Username', 'alice')
     Add-Step 'Enable allows the account again' (($enable.ExitCode -eq 0) -and ((Get-Scalar "SELECT disabled FROM public.app_users WHERE username = 'alice'") -eq 'f')) $enable.StdOut
     $revoke = Invoke-Manage @('-Operation', 'RevokeSessions', '-Username', 'bob.viewer')
     Add-Step 'RevokeSessions signs the user out' (($revoke.ExitCode -eq 0) -and ((Get-SessionCount 'bob.viewer') -eq '0')) $revoke.StdOut
-    $null = Invoke-Sql "INSERT INTO public.auth_login_throttle (username_key, failure_count, window_started_at, locked_until) VALUES ('alice', 5, now(), now() + interval '10 minutes'), ('bob.viewer', 1, now(), NULL);"
-    $listLocked = Invoke-Manage @('-Operation', 'List')
-    Add-Step 'List shows both accounts, the lock state, and no hash' (($listLocked.ExitCode -eq 0) -and ($listLocked.StdOut -match 'alice') -and ($listLocked.StdOut -match 'bob\.viewer') -and ($listLocked.StdOut -notmatch 'argon2id\$')) ''
-    $unlock = Invoke-Manage @('-Operation', 'Unlock', '-Username', 'alice')
-    Add-Step 'Unlock clears only that username''s throttle' (($unlock.ExitCode -eq 0) -and ((Get-Scalar 'SELECT string_agg(username_key, chr(44)) FROM public.auth_login_throttle') -eq 'bob.viewer')) $unlock.StdOut
 
-    # Atomicity: a trigger makes the session DELETE fail, so the role change in the same transaction must roll back.
+    # Account-admin capability (CLI-only GrantAccountAdmin / RevokeAccountAdmin) and dual-key Unlock.
+    $grantAdmin = Invoke-Manage @('-Operation', 'GrantAccountAdmin', '-Username', 'alice')
+    $grantAgain = Invoke-Manage @('-Operation', 'GrantAccountAdmin', '-Username', 'alice')
+    Add-Step 'GrantAccountAdmin sets can_manage_accounts=true idempotently' (($grantAdmin.ExitCode -eq 0) -and ($grantAgain.ExitCode -eq 0) -and ((Get-Scalar "SELECT can_manage_accounts FROM public.app_users WHERE username = 'alice'") -eq 't')) $grantAdmin.StdOut
+    $null = Invoke-Sql $seedSessions
+    $revokeAdmin = Invoke-Manage @('-Operation', 'RevokeAccountAdmin', '-Username', 'alice')
+    Add-Step 'RevokeAccountAdmin clears can_manage_accounts and revokes sessions' (($revokeAdmin.ExitCode -eq 0) -and ((Get-Scalar "SELECT can_manage_accounts FROM public.app_users WHERE username = 'alice'") -eq 'f') -and ((Get-SessionCount 'alice') -eq '0') -and ((Get-SessionCount 'bob.viewer') -eq '2')) $revokeAdmin.StdOut
+    $null = Invoke-Sql 'DELETE FROM public.auth_sessions;'
+    $badAdminFlag = Invoke-Manage @('-Operation', 'SetRole', '-Username', 'alice', '-Role', 'operator', '-AccountAdmin')
+    Add-Step 'Refused: -AccountAdmin on non-Add operation' (($badAdminFlag.ExitCode -eq 1) -and ($badAdminFlag.StdErr -match 'only valid for Add')) $badAdminFlag.StdErr
+
+    # Dual-key Unlock clears both username and verified-email SHA-256 throttle rows.
+    $null = Invoke-Sql "UPDATE public.app_users SET email = 'alice@example.test', email_verified_at = now() WHERE username = 'alice';"
+    $null = Invoke-Sql "INSERT INTO public.auth_login_throttle (username_key, failure_count, window_started_at, locked_until) VALUES ('alice', 5, now(), now() + interval '10 minutes'), (encode(sha256(convert_to('alice@example.test', 'UTF8')), 'hex'), 5, now(), now() + interval '10 minutes'), ('bob.viewer', 1, now(), NULL);"
+    $listLocked = Invoke-Manage @('-Operation', 'List')
+    Add-Step 'List shows both accounts, account_admin/email columns, lock state, and no hash' (($listLocked.ExitCode -eq 0) -and ($listLocked.StdOut -match 'alice') -and ($listLocked.StdOut -match 'alice@example\.test') -and ($listLocked.StdOut -match 'bob\.viewer') -and ($listLocked.StdOut -notmatch 'argon2id\$')) ''
+    $unlock = Invoke-Manage @('-Operation', 'Unlock', '-Username', 'alice')
+    Add-Step 'Unlock clears both username and verified-email throttle keys for that account only' (($unlock.ExitCode -eq 0) -and ((Get-Scalar 'SELECT string_agg(username_key, chr(44)) FROM public.auth_login_throttle') -eq 'bob.viewer')) $unlock.StdOut
+
+    # Atomicity: a trigger makes the session DELETE fail, so the role/password/disable/revoke-admin change in the same transaction must roll back.
+    $null = Invoke-Manage @('-Operation', 'GrantAccountAdmin', '-Username', 'alice')
     $null = Invoke-Sql @'
 CREATE FUNCTION public.dbsec_block_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'induced failure'; END $$;
 CREATE TRIGGER dbsec_block_delete BEFORE DELETE ON public.auth_sessions FOR EACH ROW EXECUTE FUNCTION public.dbsec_block_delete();
 '@
     $null = Invoke-Sql $seedSessions
-    $hashBefore = Get-Scalar "SELECT password_hash || '|' || role || '|' || disabled FROM public.app_users WHERE username = 'alice'"
+    $hashBefore = Get-Scalar "SELECT password_hash || '|' || role || '|' || disabled || '|' || can_manage_accounts FROM public.app_users WHERE username = 'alice'"
     $failedRole = Invoke-Manage @('-Operation', 'SetRole', '-Username', 'alice', '-Role', 'operator')
     $failedReset = Invoke-Manage @('-Operation', 'ResetPassword', '-Username', 'alice', '-PasswordEnvironmentVariable', 'DBSEC_PASSWORD')
     $failedDisable = Invoke-Manage @('-Operation', 'Disable', '-Username', 'alice')
-    $hashAfter = Get-Scalar "SELECT password_hash || '|' || role || '|' || disabled FROM public.app_users WHERE username = 'alice'"
-    Add-Step 'An induced session-delete failure rolls back SetRole, ResetPassword and Disable completely' (($failedRole.ExitCode -eq 1) -and ($failedReset.ExitCode -eq 1) -and ($failedDisable.ExitCode -eq 1) -and ($hashBefore -ceq $hashAfter) -and ((Get-SessionCount 'alice') -eq '2')) "role/hash/disabled unchanged; sessions=$(Get-SessionCount 'alice')"
+    $failedRevokeAdmin = Invoke-Manage @('-Operation', 'RevokeAccountAdmin', '-Username', 'alice')
+    $hashAfter = Get-Scalar "SELECT password_hash || '|' || role || '|' || disabled || '|' || can_manage_accounts FROM public.app_users WHERE username = 'alice'"
+    Add-Step 'An induced session-delete failure rolls back SetRole, ResetPassword, Disable and RevokeAccountAdmin completely' (($failedRole.ExitCode -eq 1) -and ($failedReset.ExitCode -eq 1) -and ($failedDisable.ExitCode -eq 1) -and ($failedRevokeAdmin.ExitCode -eq 1) -and ($hashBefore -ceq $hashAfter) -and ((Get-SessionCount 'alice') -eq '2')) "role/hash/disabled/admin unchanged; sessions=$(Get-SessionCount 'alice')"
     $null = Invoke-Sql 'DROP TRIGGER dbsec_block_delete ON public.auth_sessions; DROP FUNCTION public.dbsec_block_delete();'
     $null = Invoke-Sql 'DELETE FROM public.auth_sessions;'
 
     $immutableName = Invoke-Sql "UPDATE public.app_users SET username = 'renamed' WHERE username = 'alice'" -AllowFailure -Extra @('-v', 'VERBOSITY=sqlstate')
+    $immutableInvitedBy = Invoke-Sql "UPDATE public.app_users SET invited_by_user_id = (SELECT id FROM public.app_users WHERE username = 'bob.viewer') WHERE username = 'alice'" -AllowFailure -Extra @('-v', 'VERBOSITY=sqlstate')
     $immutableDelete = Invoke-Sql "DELETE FROM public.app_users WHERE username = 'alice'" -AllowFailure -Extra @('-v', 'VERBOSITY=sqlstate')
-    Add-Step 'A username cannot be changed and an account cannot be deleted, even by the admin' (($immutableName.ExitCode -ne 0) -and ($immutableName.StdErr -match '23001') -and ($immutableDelete.ExitCode -ne 0) -and ($immutableDelete.StdErr -match '23001')) ''
+    Add-Step 'username, invited_by_user_id and row deletion are protected by trigger even for the admin' (($immutableName.ExitCode -ne 0) -and ($immutableName.StdErr -match '23001') -and ($immutableInvitedBy.ExitCode -ne 0) -and ($immutableInvitedBy.StdErr -match '23001') -and ($immutableDelete.ExitCode -ne 0) -and ($immutableDelete.StdErr -match '23001')) ''
     $leak = @($allOutputs | Where-Object { $_ -and ($_.Contains($userPassword) -or $_.Contains($secondPassword) -or $_.Contains($hashRow) -or $_.Contains($newHash) -or $_ -match 'argon2id\$v=') })
     Add-Step 'No password and no hash appeared in any output of any script' ($leak.Count -eq 0) ''
 
-    # Actor movements and ephemeral rows used by the backup scenario.
+    # Admin-only OIDC identity mapping operations (LinkOidc, ListOidc, UnlinkOidc).
+    $oidcIssuer = 'https://idp.example.test/v2.0'
+    $oidcSubject = 'sub-alice-001'
+    $linkOidc = Invoke-Manage @('-Operation', 'LinkOidc', '-Username', 'alice', '-OidcIssuer', $oidcIssuer, '-OidcSubject', $oidcSubject)
+    $linkOidcRepeat = Invoke-Manage @('-Operation', 'LinkOidc', '-Username', 'alice', '-OidcIssuer', $oidcIssuer, '-OidcSubject', $oidcSubject)
+    $linkOidcConflict = Invoke-Manage @('-Operation', 'LinkOidc', '-Username', 'bob.viewer', '-OidcIssuer', $oidcIssuer, '-OidcSubject', $oidcSubject)
+    $listOidc = Invoke-Manage @('-Operation', 'ListOidc', '-Username', 'alice')
+    Add-Step 'LinkOidc links a stable (issuer, subject) idempotently, blocks cross-user hijack, and ListOidc shows it' (($linkOidc.ExitCode -eq 0) -and ($linkOidcRepeat.ExitCode -eq 0) -and ($linkOidcConflict.ExitCode -eq 1) -and ($linkOidcConflict.StdErr -match 'already linked to another user') -and ($listOidc.ExitCode -eq 0) -and ($listOidc.StdOut -match 'sub-alice-001')) $linkOidc.StdOut
+    $null = Invoke-Sql $seedSessions
+    $unlinkOidc = Invoke-Manage @('-Operation', 'UnlinkOidc', '-Username', 'alice', '-OidcIssuer', $oidcIssuer, '-OidcSubject', $oidcSubject)
+    Add-Step 'UnlinkOidc removes the mapping and revokes that account''s active sessions' (($unlinkOidc.ExitCode -eq 0) -and ((Get-Scalar 'SELECT count(*) FROM public.app_user_oidc_identities') -eq '0') -and ((Get-SessionCount 'alice') -eq '0') -and ((Get-SessionCount 'bob.viewer') -eq '2')) $unlinkOidc.StdOut
+    $null = Invoke-Sql 'DELETE FROM public.auth_sessions;'
+    # Re-link one OIDC identity so backup/restore verifies app_user_oidc_identities persistence.
+    $relinkOidc = Invoke-Manage @('-Operation', 'LinkOidc', '-Username', 'alice', '-OidcIssuer', $oidcIssuer, '-OidcSubject', $oidcSubject)
+    Add-Step 'Re-linking OIDC identity succeeds for backup/restore drill' (($relinkOidc.ExitCode -eq 0) -and ((Get-Scalar 'SELECT count(*) FROM public.app_user_oidc_identities') -eq '1')) $relinkOidc.StdOut
+
+    # Actor movements and ephemeral rows used by the backup scenario (all 6 ephemeral tables populated).
     $null = Invoke-Sql @'
 INSERT INTO public.stock_movements (item_id, change, reason, actor_user_id, actor_username)
 SELECT 1, 2, 'receipt by alice', id, username FROM public.app_users WHERE username = 'alice';
@@ -608,6 +698,10 @@ UPDATE public.items SET quantity = quantity + 2 WHERE id = 1;
 '@
     $null = Invoke-Sql $seedSessions
     $null = Invoke-Sql "INSERT INTO public.auth_login_throttle (username_key, failure_count) VALUES ('alice', 2) ON CONFLICT DO NOTHING;"
+    $null = Invoke-Sql "INSERT INTO public.auth_oidc_states (state_hash, binding_hash, nonce, code_verifier, expires_at) VALUES (decode(repeat('ab', 32), 'hex'), decode(repeat('cd', 32), 'hex'), repeat('n', 32), repeat('v', 64), now() + interval '5 minutes');"
+    $null = Invoke-Sql "INSERT INTO public.auth_account_invites (id, token_hash, username, display_name, email, role, invited_by_user_id, expires_at) SELECT repeat('b', 32), decode(repeat('ef', 32), 'hex'), 'carol.pending', 'Carol Pending', 'carol.pending@example.test', 'viewer', id, now() + interval '48 hours' FROM public.app_users WHERE username = 'alice';"
+    $null = Invoke-Sql "INSERT INTO public.auth_action_tokens (token_hash, purpose, user_id, target_email, user_password_changed_at, expires_at) SELECT decode(repeat('fe', 32), 'hex'), 'password_reset', id, NULL, password_changed_at, now() + interval '30 minutes' FROM public.app_users WHERE username = 'alice';"
+    $null = Invoke-Sql "INSERT INTO public.auth_action_throttle (scope, throttle_key, attempt_count) VALUES ('password_reset_req', 'global', 1);"
 
     # ---- 7. Set-AnalyticsAccess -------------------------------------------------------------------------
     Write-Host '7. Set-AnalyticsAccess'
@@ -639,7 +733,12 @@ UPDATE public.items SET quantity = quantity + 2 WHERE id = 1;
         @('read public.items', @('SELECT count(*) FROM public.items')),
         @('read public.stock_movements', @('SELECT count(*) FROM public.stock_movements')),
         @('read public.app_users', @('SELECT count(*) FROM public.app_users')),
+        @('read public.app_user_oidc_identities', @('SELECT count(*) FROM public.app_user_oidc_identities')),
         @('read public.auth_sessions', @('SELECT count(*) FROM public.auth_sessions')),
+        @('read public.auth_oidc_states', @('SELECT count(*) FROM public.auth_oidc_states')),
+        @('read public.auth_account_invites', @('SELECT count(*) FROM public.auth_account_invites')),
+        @('read public.auth_action_tokens', @('SELECT count(*) FROM public.auth_action_tokens')),
+        @('read public.auth_action_throttle', @('SELECT count(*) FROM public.auth_action_throttle')),
         @('read public.schema_migrations', @('SELECT count(*) FROM public.schema_migrations')),
         @('write public.items after SET default_transaction_read_only = off', @('SET default_transaction_read_only = off', "INSERT INTO public.items (sku, name, unit_cost) VALUES ('Z', 'Z', 1)")),
         @('update the view after SET default_transaction_read_only = off', @('SET default_transaction_read_only = off', "UPDATE analytics.item_stock SET name = 'x'")),
@@ -687,29 +786,48 @@ UPDATE public.items SET quantity = quantity + 2 WHERE id = 1;
     $newBackups = Join-Path $TempDirectory 'backups-new'
     $newRun = Invoke-Script 'Backup-Database.ps1' @('-ProjectName', $Project, '-BackupDirectory', $newBackups)
     $newDump = @(Get-ChildItem -LiteralPath $newBackups -Filter 'inventory-*.dump' -File)
-    Add-Step 'New Backup-Database.ps1 succeeds while sessions and throttle rows exist' (($newRun.ExitCode -eq 0) -and ($newDump.Count -eq 1) -and ($newRun.StdOut -match 'Data excluded from the dump: public\.auth_sessions, public\.auth_login_throttle')) "exit $($newRun.ExitCode)"
+    Add-Step 'New Backup-Database.ps1 succeeds while all 6 ephemeral auth tables hold rows' (($newRun.ExitCode -eq 0) -and ($newDump.Count -eq 1) -and ($newRun.StdOut -match 'Data excluded from the dump: public\.auth_sessions, public\.auth_login_throttle, public\.auth_oidc_states, public\.auth_account_invites, public\.auth_action_tokens, public\.auth_action_throttle')) "exit $($newRun.ExitCode)"
     if ($newDump.Count -ne 1) { throw 'No new backup to drill.' }
     $manifestFile = [IO.Path]::ChangeExtension($newDump[0].FullName, '.manifest.json')
     $manifestText = Get-Content -LiteralPath $manifestFile -Raw
     $manifest = $manifestText | ConvertFrom-Json
-    Add-Step 'Manifest records the excluded tables and that password hashes are inside; it holds no hash, token or session row' (((@($manifest.dump.dataExcludedTables) -join ',') -ceq 'public.auth_sessions,public.auth_login_throttle') -and ($manifest.dump.containsPasswordHashes -eq $true) -and ($manifestText -notmatch 'argon2id\$v=') -and (@($manifest.sourceFingerprint.tables.PSObject.Properties.Name) -notcontains 'auth_sessions') -and (@($manifest.limitations | Where-Object { $_ -match 'signs every user out' }).Count -eq 1)) ''
+    Add-Step 'Manifest records all 6 excluded ephemeral tables and that password hashes are inside; holds no secret' (((@($manifest.dump.dataExcludedTables) -join ',') -ceq 'public.auth_sessions,public.auth_login_throttle,public.auth_oidc_states,public.auth_account_invites,public.auth_action_tokens,public.auth_action_throttle') -and ($manifest.dump.containsPasswordHashes -eq $true) -and ($manifestText -notmatch 'argon2id\$v=') -and (@($manifest.sourceFingerprint.tables.PSObject.Properties.Name) -notcontains 'auth_sessions') -and (@($manifest.sourceFingerprint.tables.PSObject.Properties.Name) -notcontains 'auth_oidc_states') -and (@($manifest.sourceFingerprint.tables.PSObject.Properties.Name) -notcontains 'auth_account_invites') -and (@($manifest.sourceFingerprint.tables.PSObject.Properties.Name) -notcontains 'auth_action_tokens') -and (@($manifest.sourceFingerprint.tables.PSObject.Properties.Name) -notcontains 'auth_action_throttle') -and (@($manifest.sourceFingerprint.tables.PSObject.Properties.Name) -contains 'app_user_oidc_identities') -and (@($manifest.limitations | Where-Object { $_ -match 'signs every user out' }).Count -eq 1)) ''
     $null = Invoke-Docker -Arguments @('cp', $newDump[0].FullName, "${DbName}:/tmp/dbsec-toc.dump")
     $toc = (Invoke-Docker -Arguments @('exec', $DbName, 'pg_restore', '--list', '/tmp/dbsec-toc.dump')).StdOut
     $null = Invoke-Docker -AllowFailure -Arguments @('exec', $DbName, 'rm', '-f', '--', '/tmp/dbsec-toc.dump')
-    Add-Step 'The dump holds app_users data and the sessions/throttle definitions, but not their data' (($toc -match 'TABLE DATA public app_users') -and ($toc -match 'TABLE public auth_sessions') -and ($toc -match 'TABLE public auth_login_throttle') -and ($toc -notmatch 'TABLE DATA public auth_sessions') -and ($toc -notmatch 'TABLE DATA public auth_login_throttle')) ''
+    Add-Step 'The dump holds app_users/OIDC mapping data and ephemeral table definitions, but not ephemeral data' (($toc -match 'TABLE DATA public app_users') -and ($toc -match 'TABLE DATA public app_user_oidc_identities') -and ($toc -match 'TABLE public auth_sessions') -and ($toc -match 'TABLE public auth_login_throttle') -and ($toc -match 'TABLE public auth_oidc_states') -and ($toc -match 'TABLE public auth_account_invites') -and ($toc -match 'TABLE public auth_action_tokens') -and ($toc -match 'TABLE public auth_action_throttle') -and ($toc -notmatch 'TABLE DATA public auth_sessions') -and ($toc -notmatch 'TABLE DATA public auth_login_throttle') -and ($toc -notmatch 'TABLE DATA public auth_oidc_states') -and ($toc -notmatch 'TABLE DATA public auth_account_invites') -and ($toc -notmatch 'TABLE DATA public auth_action_tokens') -and ($toc -notmatch 'TABLE DATA public auth_action_throttle')) ''
     $drillNew = Get-DrillSummary (Invoke-Script 'Test-DatabaseRestore.ps1' @('-ProjectName', $Project, '-BackupDirectory', $newBackups, '-BackupPath', $newDump[0].FullName))
     $expectedChecks = @(
         'RESTORE DRILL PASSED',
         '\[PASS\] Dependent roles created as NOLOGIN .*inventory_analytics',
         '\[PASS\] Restored database equals the live source fingerprint',
         '\[PASS\] Table app_users: rows and data hash - rows=2',
-        '\[PASS\] Restored auth_sessions and auth_login_throttle hold no rows .* - rows=0',
+        '\[PASS\] Table app_user_oidc_identities: rows and data hash - rows=1',
+        '\[PASS\] Restored auth_sessions and auth_login_throttle and auth_oidc_states and auth_account_invites and auth_action_tokens and auth_action_throttle hold no rows .* - rows=0',
         '\[PASS\] Schema: analytics_view_definitions',
         '\[PASS\] inventory_app reads app_users - allowed',
-        '\[PASS\] inventory_app cannot update app_users\.role - denied with SQLSTATE 42501',
-        '\[PASS\] inventory_app cannot update app_users\.password_hash - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app inserts app_users allowed columns \(no row inserted\) - allowed',
+        '\[PASS\] inventory_app has USAGE on app_users_id_seq - allowed',
+        '\[PASS\] inventory_app cannot insert app_users\.can_manage_accounts - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app updates app_users allowed lifecycle columns \(no row\) - allowed',
+        '\[PASS\] inventory_app cannot update app_users\.can_manage_accounts - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app cannot update app_users\.username - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app cannot update app_users\.invited_by_user_id - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_admin cannot change an account invited_by_user_id \(trigger, 23001\) - failed with SQLSTATE 23001',
+        '\[PASS\] inventory_app reads app_user_oidc_identities - allowed',
+        '\[PASS\] inventory_app cannot insert app_user_oidc_identities - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app cannot update app_user_oidc_identities - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app cannot delete app_user_oidc_identities - denied with SQLSTATE 42501',
         '\[PASS\] inventory_app session lifecycle: insert, touch last_seen_at, delete \(allowed, rolled back\) - allowed',
         '\[PASS\] inventory_app throttle lifecycle: insert, update counters, delete \(allowed, rolled back\) - allowed',
+        '\[PASS\] inventory_app oidc state lifecycle: insert and delete \(allowed, rolled back\) - allowed',
+        '\[PASS\] inventory_app cannot update auth_oidc_states - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app account invite lifecycle: insert, update allowed columns, delete \(allowed, rolled back\) - allowed',
+        '\[PASS\] inventory_app cannot update auth_account_invites\.role - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app action token lifecycle: insert and delete \(allowed, rolled back\) - allowed',
+        '\[PASS\] inventory_app cannot update auth_action_tokens - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_app action throttle lifecycle: insert, update counters, delete \(allowed, rolled back\) - allowed',
+        '\[PASS\] inventory_app cannot update auth_action_throttle\.scope - denied with SQLSTATE 42501',
         '\[PASS\] inventory_app cannot update auth_sessions\.user_password_changed_at - denied with SQLSTATE 42501',
         '\[PASS\] inventory_app cannot create a session without a password revision \(23502\) - failed with SQLSTATE 23502',
         '\[PASS\] inventory_admin cannot change an account username \(trigger, 23001\) - failed with SQLSTATE 23001',
@@ -721,12 +839,17 @@ UPDATE public.items SET quantity = quantity + 2 WHERE id = 1;
         '\[PASS\] inventory_app cannot update the actor of a movement - denied with SQLSTATE 42501',
         '\[PASS\] inventory_analytics reads analytics\.item_stock - allowed',
         '\[PASS\] inventory_analytics cannot read public\.app_users - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_analytics cannot read public\.app_user_oidc_identities - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_analytics cannot read public\.auth_oidc_states - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_analytics cannot read public\.auth_account_invites - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_analytics cannot read public\.auth_action_tokens - denied with SQLSTATE 42501',
+        '\[PASS\] inventory_analytics cannot read public\.auth_action_throttle - denied with SQLSTATE 42501',
         '\[PASS\] inventory_analytics cannot create a table in public, even after SET default_transaction_read_only = off - denied with SQLSTATE 42501',
         '\[PASS\] inventory_app cannot read analytics\.item_stock - denied with SQLSTATE 42501',
         '\[PASS\] Restored database unchanged after the permission checks'
     )
     $missingChecks = @(Test-AllMatch $drillNew.Text $expectedChecks)
-    Add-Step 'Strict restore drill of the new backup passes with the new authentication and analytics checks' ($drillNew.Passed -and $drillNew.Fails.Count -eq 0 -and $missingChecks.Count -eq 0) "$($drillNew.Checks) checks; missing: $($missingChecks -join ' | ')"
+    Add-Step 'Strict restore drill of the new backup passes with the new authentication and analytics checks' ($drillNew.Passed -and $drillNew.Fails.Count -eq 0 -and $missingChecks.Count -eq 0) "$($drillNew.Checks) checks; fails: $($drillNew.Fails -join ' || '); missing: $($missingChecks -join ' | ')"
     $evidence["newDrillChecks"] = $drillNew.Checks
 
     # ---- 9. coverage refuses unknown objects -----------------------------------------------------------------
@@ -744,7 +867,7 @@ UPDATE public.items SET quantity = quantity + 2 WHERE id = 1;
         Add-Step "Fingerprint refuses $($case[0])" ($refused -and ($why -match $case[3])) $why
     }
     $cleanFingerprint = Get-DatabaseFingerprint -Container $DbName
-    Add-Step 'After removing them the fingerprint works again and equals the earlier one' (@(Compare-Fingerprint $fingerprintPost $cleanFingerprint | Where-Object { $_ -notlike 'table:schema_migrations:*' -and $_ -notlike 'table:app_users:*' -and $_ -notlike 'table:stock_movements:*' -and $_ -notlike 'table:items:*' -and $_ -notlike 'invariant:*' -and $_ -notlike 'sequences*' }).Count -eq 0) ''
+    Add-Step 'After removing them the fingerprint works again and equals the earlier one' (@(Compare-Fingerprint $fingerprintPost $cleanFingerprint | Where-Object { $_ -notlike 'table:schema_migrations:*' -and $_ -notlike 'table:app_users:*' -and $_ -notlike 'table:app_user_oidc_identities:*' -and $_ -notlike 'table:stock_movements:*' -and $_ -notlike 'table:items:*' -and $_ -notlike 'invariant:*' -and $_ -notlike 'sequences*' }).Count -eq 0) ''
 
     # ---- optional: an older real backup of the live project ------------------------------------------------
     if ($LiveBackupPath) {
