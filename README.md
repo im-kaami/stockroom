@@ -2,7 +2,9 @@
 
 Stockroom is a web application for teams that receive, issue, and monitor physical inventory. It answers three everyday questions: what is on hand, which items need replenishment, and who recorded each stock change.
 
-[Quick start](#quick-start) · [Using Stockroom](#using-stockroom) · [Architecture](#architecture) · [Testing](#testing) · [Deployment and recovery](#deployment-and-recovery)
+[Live application](https://stockroom.mihbuild.tech/) · [Quick start](#quick-start) · [Using Stockroom](#using-stockroom) · [Architecture](#architecture) · [Testing](#testing) · [Deployment and recovery](#deployment-and-recovery)
+
+The hosted release runs on Azure Container Apps. Sign in with a Stockroom account to use it, or follow the quick start to run your own instance.
 
 ## Quick start
 
