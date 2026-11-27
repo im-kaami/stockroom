@@ -43,7 +43,7 @@ A **viewer** can browse inventory and reports. An **operator** can also manage i
 
 ## Inventory analytics with InsightForge
 
-Stockroom keeps daily inventory operations strict and transactional while offloading exploration, charting, and natural-language Q&A to [InsightForge](https://insights.mihbuild.tech/). Separating operational writes from analytical reads gives the team deeper visibility into stock behavior without letting ad-hoc queries touch or lock live inventory tables.
+Stockroom handles inventory transactions and uses the existing [InsightForge](https://insights.mihbuild.tech/) platform for natural-language questions, SQL results, charts, and AI summaries. The Stockroom project provides the inventory application, curated data views, read-only access, approved questions, and integration and deployment tooling.
 
 ### How inventory is analyzed
 
@@ -54,9 +54,9 @@ Stockroom keeps daily inventory operations strict and transactional while offloa
 ### Data isolation and governance
 
 - **Curated read-only views:** Migration [`0003_analytics_views.sql`](database/migrations/0003_analytics_views.sql) exposes only two views—`analytics.item_stock` and `analytics.stock_movement_daily`—to the least-privilege `inventory_analytics` role. User accounts, password hashes, sessions, movement reasons, actor usernames, and FX snapshots are excluded by design.
-- **Scheduled signed dataset sync:** In hosted deployments, a scheduled job ([`ops/sync_insightforge.py`](ops/sync_insightforge.py)) connects strictly as `inventory_analytics`, exports both views inside a single `REPEATABLE READ READ ONLY` snapshot, and pushes HMAC-SHA256-signed payloads to InsightForge every 15 minutes.
+- **Scheduled signed dataset sync:** The hosted deployment script configures a [15-minute sync job](scripts/Azure-SyncInsightForge.ps1). On each run, [the exporter](ops/sync_insightforge.py) reads both views in one `REPEATABLE READ READ ONLY` transaction as `inventory_analytics` and sends a signed snapshot to InsightForge over HTTPS. Hosted results reflect the last successful snapshot.
 - **Unified SSO, access sync, and session revocation:** Signed-in Google SSO users launch InsightForge in one click from **Reports & Analytics**. PostgreSQL triggers ([`0007_org_access_sync.sql`](database/migrations/0007_org_access_sync.sql)) and a background worker ([`backend/access_sync.py`](backend/access_sync.py)) automatically sync verified Stockroom users to the InsightForge workspace, while [`backend/session_revocation.py`](backend/session_revocation.py) propagates logouts, password resets, role changes, and account disablement via HMAC-signed webhooks.
-- **Honest analytical scope:** Stockroom records physical quantities and purchase cost—not sales prices, revenue, or profit. Dataset scope guidance and guardrails warn against inferring unsupported commercial metrics from withdrawals, and AI summaries always point back to the underlying SQL and table for verification.
+- **Interpreting results:** The available measures are physical quantities and purchase cost. Review the SQL and result table before relying on a chart or AI summary. Withdrawals can include adjustments or write-offs, so the data cannot establish sales or profit.
 - **Optional local-only mode:** For offline or private deployments, [`integrations/insightforge/`](integrations/insightforge/) and [`backend/analytics.py`](backend/analytics.py) support a local InsightForge instance backed by a `pg_hba`-restricted loopback forwarder and a local Ollama model (`LOCAL_ONLY=true`) with zero cloud AI data transfer.
 
 ## Architecture
@@ -90,6 +90,8 @@ flowchart TD
 
 Nginx serves the static frontend and proxies same-origin `/api/*` traffic to FastAPI. FastAPI enforces HttpOnly session cookies, allowed origins, CSRF tokens, and role permissions, updating inventory balances and movement history in the same PostgreSQL transaction as the restricted `inventory_app` role. SQL migrations are numbered and checksum-verified. Analytics reads flow exclusively through the two curated `analytics` views under the separate `inventory_analytics` role, keeping InsightForge decoupled from operational credentials and tables while staying synchronized on data and user access.
 
+Locally, Docker Compose gives the frontend, backend, and database their own containers. Nginx reaches the API as `backend:8000`, and FastAPI connects to `db:5432` on the Compose network. PostgreSQL has no published port, and the named `inventory_data` volume preserves its files across container replacements. The local InsightForge setup queries the same two views through a restricted loopback forwarder. The hosted InsightForge setup reads the exported snapshots in the diagram above.
+
 | Path | Contents |
 | --- | --- |
 | [`frontend/`](frontend/) | HTML, CSS, JavaScript, Nginx configuration, and browser DOM tests |
@@ -105,6 +107,8 @@ Nginx serves the static frontend and proxies same-origin `/api/*` traffic to Fas
 [.env.example](.env.example) documents local settings alongside optional OIDC, SMTP mail, session revocation webhook (`ORG_SESSION_REVOKE_*`), workspace roster sync (`ORG_ACCESS_SYNC_*`), and scheduled analytics export (`INSIGHTFORGE_SYNC_*`, `ORG_DATASET_SYNC_SECRET`) settings. Compose binds the UI to `127.0.0.1:3100` and the API to `127.0.0.1:8100`. Hosted deployments should configure exact HTTPS origins, keep `Secure` cookies enabled, and store database credentials and HMAC shared secrets in the deployment secret store.
 
 ## Testing
+
+Use `docker compose ps` for container status and `docker compose logs frontend backend db` for local logs. The API exposes separate liveness and readiness checks. The hosted analytics sync job emits a sanitized run summary with status and counts.
 
 The application suite uses a disposable Compose project, database, and credentials. It checks migration and upgrade paths, database role privileges, authentication, inventory and reporting workflows, access sync and revocation contracts, the frontend DOM, and backup restoration. Install Node.js 20 or later for the frontend tests.
 
