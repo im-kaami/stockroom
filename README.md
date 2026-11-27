@@ -62,7 +62,7 @@ Stockroom keeps daily inventory operations strict and transactional while offloa
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TD
     Browser["Browser"]
 
     subgraph App["Stockroom Web & API"]
@@ -76,15 +76,15 @@ flowchart LR
     end
 
     SyncJob["Analytics Sync Job (15m)"]
-    IF["InsightForge Analytics (insights.mihbuild.tech)"]
+    IF["InsightForge (insights.mihbuild.tech)"]
 
     Browser -->|"HTTPS UI & /api/*"| Web
     Web -->|"Same-origin proxy"| API
-    API -->|"inventory_app (transactional R/W)"| CoreDB
+    API -->|"inventory_app (R/W)"| CoreDB
     CoreDB -.->|"Curated views"| Views
     Views -->|"inventory_analytics (read-only)"| SyncJob
-    SyncJob -->|"HMAC-signed dataset sync"| IF
-    API -->|"HMAC-signed access sync & revocation"| IF
+    SyncJob -->|"HMAC dataset sync"| IF
+    API -->|"HMAC access sync & revocation"| IF
     Browser -.->|"Shared OIDC SSO"| IF
 ```
 
